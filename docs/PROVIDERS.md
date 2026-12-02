@@ -32,6 +32,7 @@ Why this pair:
 
 | Provider | Plan | Price | Notes |
 |---|---|---|---|
+| **Leaseweb** | VPS 1, Amsterdam (NL) or Frankfurt (DE) | €4.99/mo for new contracts from 1 Aug 2026 (≈ €6.24 with 25% VAT if the listed price is ex-VAT; confirm at checkout) | 4 vCPU, 6 GB RAM, 100 GB NVMe, **30 TB** outgoing traffic, 10 Gbit/s, monthly billing. The strongest specs per euro, and a good **S2 in Amsterdam** (another country from netcup DE). Risk: Leaseweb ranges are widely used by commercial VPNs and hosting, so they are more likely to be blocked at ASN level. Field reports will show whether this happens. |
 | IONOS | VPS Linux XS (DE/ES/UK) | €1–2.50/mo incl. VAT, **€10 setup**, cheapest with a 24-month term | 1 vCore/1 GB is enough for 15 users. Unlimited traffic at 1 Gbit/s. A good **third server or emergency replacement** at a separate ASN (AS8560). |
 | OVHcloud | VPS-1 in a second region | ≈ €4.8/mo | Same provider, so it doesn't give provider independence. Use it only if netcup is unavailable. |
 | Hetzner | CX23 | €5.49 net + IPv4 | **Not recommended.** The cost-optimised plans are often listed as unavailable after the 2026 price rises, and Hetzner ranges are heavily used (and blocked) for VPNs. |
