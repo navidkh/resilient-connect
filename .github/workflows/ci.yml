@@ -1,0 +1,38 @@
+name: ci
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"   # weekly: catch upstream client/server incompatibilities early
+
+permissions:
+  contents: read
+
+jobs:
+  lint-unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update -q && sudo apt-get install -y -q shellcheck age
+      - run: pip install -e ".[test]"
+      - run: shellcheck -S warning server/install.sh tests/e2e/run_e2e.sh tools/*.sh
+      - run: python -m py_compile server/agent/vpn_agent.py
+      - run: python -m pytest -q
+        env:
+          XRAY_BIN: /nonexistent   # config validation test is covered in e2e
+
+  e2e:
+    runs-on: ubuntu-24.04
+    needs: lint-unit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.24" }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update -q && sudo apt-get install -y -q nftables age iproute2 curl
+      - run: pip install -e ".[test]"
+      - run: sudo -E env "PATH=$PATH" DEST=/opt/testbin tools/fetch-test-binaries.sh
+      - run: sudo -E env "PATH=$PATH" bash tests/e2e/run_e2e.sh

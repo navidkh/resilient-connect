@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""E2E assertions. phase1/phase2 run inside the client namespace; 'agent' runs on the host."""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+WORK = Path(os.environ["WORK"])
+STATE = Path(os.environ["VPNCTL_HOME"])
+DIAG = "http://203.0.113.10"
+VIA = {"mom-vision": 21080, "mom-xhttp": 21081, "dad-vision": 21082, "dad-xhttp": 21083}
+results = []
+
+
+def curl(url, via=None, data=None, timeout=10, extra=()):
+    cmd = ["curl", "-sS", "-m", str(timeout), "-o", "-", "-w", "\n%{http_code}"]
+    if via:
+        cmd += ["-x", f"socks5h://127.0.0.1:{VIA[via]}"]
+    if data is not None:
+        cmd += ["-H", "Content-Type: application/json", "--data-binary", "@-"]
+    cmd += list(extra) + [url]
+    env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+    r = subprocess.run(cmd, input=data.encode() if isinstance(data, str) else data, capture_output=True, env=env)
+    out = r.stdout.decode(errors="replace")
+    body, _, code = out.rpartition("\n")
+    return (int(code) if code.isdigit() else 0), body
+
+
+def check(name, cond, detail=""):
+    results.append((name, bool(cond)))
+    print(f"  {'PASS' if cond else 'FAIL'}  {name}  {detail if not cond else ''}")
+
+
+def users():
+    return json.loads((STATE / "users.json").read_text())
+
+
+def report_payload(net="cellular"):
+    return json.dumps({"latency": {"median": 85, "p95": 140, "samples": 15, "failures": 0},
+                       "download_mbps": 20.0, "upload_mbps": 5.0,
+                       "stability": {"duration_s": 40, "attempts": 40, "ok": 40, "loss_pct": 0},
+                       "network_type_user": net,
+                       "client": {"ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X)", "os": "iOS 18.1",
+                                  "browser": "Safari", "tz": "Asia/Tehran"},
+                       "started_at": "2026-12-02T10:00:00Z", "finished_at": "2026-12-02T10:01:00Z",
+                       "browsing_history": ["must-be-dropped"]})
+
+
+def wait_ready():
+    for _ in range(30):
+        if curl(f"{DIAG}/healthz", via="mom-vision", timeout=3)[0] == 200:
+            return
+        time.sleep(0.5)
+
+
+def phase1():
+    wait_ready()
+    u = users()
+    tok_mom = u["mom"]["diag_token"]
+    for via, transport in (("mom-vision", "reality-tcp"), ("mom-xhttp", "reality-xhttp")):
+        code, body = curl("http://45.91.0.2/", via=via)
+        check(f"{via}: internet reachable through tunnel", code == 200 and "internet-ok" in body, f"{code} {body[:80]}")
+        code, body = curl(f"{DIAG}/healthz", via=via)
+        check(f"{via}: diag endpoint identifies transport", code == 200 and transport in body, body)
+        code, body = curl(f"{DIAG}/t/{tok_mom}", via=via)
+        check(f"{via}: personal test page served", code == 200 and "تست" in body and transport in body, str(code))
+        code, body = curl(f"{DIAG}/api/report/{tok_mom}", via=via, data=report_payload())
+        check(f"{via}: field report accepted", code == 200 and '"ok": true' in body, body)
+        code, _ = curl(f"{DIAG}/api/down?bytes=5000000", via=via, timeout=20)
+        check(f"{via}: 5 MB download through tunnel", code == 200)
+        code, _ = curl(f"{DIAG}/api/up", via=via, data=b"x" * 2_000_000, timeout=20)
+        check(f"{via}: 2 MB upload through tunnel", code == 200)
+        # isolation: server-local services must be unreachable from the tunnel
+        code, _ = curl("http://127.0.0.1:7777/", via=via, timeout=5)
+        check(f"{via}: server loopback blocked", code != 200, str(code))
+        code, _ = curl("http://45.90.0.1:7777/", via=via, timeout=5)
+        check(f"{via}: server's own public IP blocked", code != 200, str(code))
+        code, _ = curl("http://10.66.1.1:7777/", via=via, timeout=5)
+        check(f"{via}: private ranges blocked", code != 200, str(code))
+    code, _ = curl(f"{DIAG}/t/not-a-valid-token-123", via="mom-vision")
+    check("invalid diag token rejected", code == 404)
+    code, _ = curl(f"{DIAG}/healthz", via="dad-vision")
+    check("second user (dad) connects independently", code == 200)
+
+    # AmneziaWG
+    code, body = curl("http://45.91.0.2/", timeout=10)
+    check("awg: internet reachable through tunnel (NAT)", code == 200 and "internet-ok" in body, f"{code}")
+    code, body = curl(f"{DIAG}/healthz")
+    check("awg: diag endpoint via DNAT identifies transport", code == 200 and "awg" in body, body)
+    code, body = curl(f"{DIAG}/api/report/{tok_mom}", data=report_payload("wifi"))
+    check("awg: field report accepted", code == 200, body)
+    code, _ = curl("http://10.66.1.1:7777/", timeout=5)
+    check("awg: server services not reachable from tunnel", code != 200, str(code))
+    code, _ = curl(f"http://10.66.1.1:8090/healthz", timeout=5)
+    check("awg: only the diag port is open on the tunnel address", code == 200)
+    import socket
+    try:
+        socket.create_connection(("45.90.0.1", 443), timeout=3).close()
+        direct = True
+    except OSError:
+        direct = False
+    check("client still reaches server endpoint directly", direct)
+
+
+def phase2():
+    for _ in range(30):
+        if curl(f"{DIAG}/healthz", via="mom-vision", timeout=3)[0] == 200:
+            break
+        time.sleep(0.5)
+    code, _ = curl("http://45.91.0.2/", via="mom-vision")
+    check("after revoke: mom (vision) still works", code == 200)
+    code, _ = curl("http://45.91.0.2/", via="mom-xhttp")
+    check("after revoke: mom (xhttp) still works", code == 200)
+    code, _ = curl("http://45.91.0.2/", timeout=8)
+    check("after revoke: mom (awg) still works without reconnect", code == 200)
+    code, _ = curl("http://45.91.0.2/", via="dad-vision", timeout=6)
+    check("after revoke: dad (vision) is refused", code != 200, str(code))
+    code, _ = curl("http://45.91.0.2/", via="dad-xhttp", timeout=6)
+    check("after revoke: dad (xhttp) is refused", code != 200, str(code))
+    tok_dad = users()["dad"]["diag_token"]
+    code, _ = curl(f"{DIAG}/t/{tok_dad}", via="mom-vision")
+    check("after revoke: dad's diag token invalid", code == 404)
+
+
+def agent():
+    chk = json.loads((WORK / "check.json").read_text())
+    ex = json.loads((WORK / "export.json").read_text())
+    st = ex["status"]
+    by = {c["id"]: c for c in st["checks"]}
+    for cid in ("reality_tcp_selfprobe", "reality_xhttp_selfprobe", "xray_port", "awg_interface", "awg_port",
+                "awg_peers", "firewall", "diag_reality-tcp", "diag_awg"):
+        check(f"agent check {cid}", by.get(cid, {}).get("ok"), json.dumps(by.get(cid)))
+    check("agent overall not FAIL", chk["overall"] != "FAIL", json.dumps(chk))
+    reps = ex["reports"]
+    check("field reports stored (3 scripted + 1 from page logic)", len(reps) >= 3, str(len(reps)))
+    check("reports attributed to correct user", all(r["user"] == "mom" for r in reps))
+    check("reports carry server-side transport", {r["transport"] for r in reps} == {"reality-tcp", "reality-xhttp", "awg"})
+    awg = next(r for r in reps if r["transport"] == "awg")
+    check("awg report identity cross-check", awg.get("tunnel_identity_match") is True)
+    check("unknown fields dropped (no browsing data)", "must-be-dropped" not in json.dumps(ex))
+    check("reports labelled as client-device measurements",
+          all(r["measured_from"] == "client-device-through-tunnel" for r in reps))
+    check("no client IPs stored", "45.90.0.2" not in json.dumps(ex))
+    act = ex["activity"]
+    check("activity: mom seen on xray", (act.get("mom", {}).get("xray") or {}).get("last_seen"))
+    check("activity: mom seen on awg", (act.get("mom", {}).get("awg") or {}).get("last_seen"))
+
+
+if __name__ == "__main__":
+    {"phase1": phase1, "phase2": phase2, "agent": agent}[sys.argv[1]]()
+    failed = [n for n, ok in results if not ok]
+    print(f"  -> {len(results) - len(failed)}/{len(results)} passed")
+    sys.exit(1 if failed else 0)

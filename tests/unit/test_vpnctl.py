@@ -1,0 +1,265 @@
+import ipaddress
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import urllib.parse
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "server" / "agent"))
+
+from vpnctl import backup, keys, ops, profiles, render  # noqa: E402
+from vpnctl.state import State, StateError  # noqa: E402
+import vpn_agent  # noqa: E402
+
+XRAY = shutil.which("xray") or os.environ.get("XRAY_BIN") or "/opt/testbin/xray-26.11.9"
+
+
+@pytest.fixture
+def st(tmp_path, monkeypatch):
+    monkeypatch.setenv("VPNCTL_HOME", str(tmp_path / "state"))
+    s = State.init()
+    pub = tmp_path / "id.pub"
+    pub.write_text("ssh-ed25519 AAAATEST admin@test\n")
+    s.config["admin"]["ssh_public_key_file"] = str(pub)
+    s.save()
+    ops.add_server(s, "s1", "198.51.100.10", provider="netcup", location="Nuremberg", monthly_cost_eur=3.69)
+    ops.add_server(s, "s2", "203.0.113.20", provider="ovh", location="Gravelines", monthly_cost_eur=4.90)
+    return s
+
+
+# ------------------------------------------------------------------ keys
+def test_reality_keys_roundtrip():
+    k = keys.reality_keypair()
+    assert keys.reality_public_from_private(k["private_key"]) == k["public_key"]
+    assert "=" not in k["private_key"] and len(k["public_key"]) == 43
+
+
+def test_wg_keys_roundtrip():
+    k = keys.wg_keypair()
+    assert keys.wg_public_from_private(k["private_key"]) == k["public_key"]
+    assert len(k["public_key"]) == 44
+
+
+@pytest.mark.parametrize("_", range(200))
+def test_awg_params_constraints(_):
+    p = keys.awg_obfuscation_params()
+    assert p["S1"] + 56 != p["S2"] and p["S2"] + 56 != p["S1"]
+    assert p["Jmin"] < p["Jmax"] < 1280
+    ranges = [tuple(map(int, p[h].split("-"))) for h in ("H1", "H2", "H3", "H4")]
+    for lo, hi in ranges:
+        assert 4 < lo < hi < 2**32
+    srt = sorted(ranges)
+    assert all(srt[i][1] < srt[i + 1][0] for i in range(3)), "header ranges overlap"
+
+
+# ------------------------------------------------------------------ state + ops
+def test_state_permissions(st):
+    assert stat.S_IMODE(st.root.stat().st_mode) == 0o700
+    for f in ("config.json", "servers.json", "users.json"):
+        assert stat.S_IMODE((st.root / f).stat().st_mode) == 0o600
+
+
+def test_server_requires_ip(st):
+    with pytest.raises(ValueError):
+        ops.add_server(st, "s3", "example.com")
+
+
+def test_names_reject_personal_style(st):
+    with pytest.raises(StateError):
+        ops.add_user(st, "Maman Joon")
+
+
+def test_users_get_unique_credentials(st):
+    a = ops.add_user(st, "mom")
+    b = ops.add_user(st, "dad")
+    assert a["uuid"] != b["uuid"] and a["diag_token"] != b["diag_token"]
+    for srv in ("s1", "s2"):
+        assert a["awg"][srv]["private_key"] != b["awg"][srv]["private_key"]
+        assert a["awg"][srv]["ip"] != b["awg"][srv]["ip"]
+        assert ipaddress.ip_address(a["awg"][srv]["ip"]) in ipaddress.ip_network(st.servers[srv]["awg"]["subnet"])
+
+
+def test_new_server_provisions_existing_users(st):
+    ops.add_user(st, "mom")
+    ops.add_server(st, "s3", "192.0.2.50")
+    assert "s3" in st.users["mom"]["awg"]
+
+
+def test_revocation_removes_everywhere(st):
+    ops.add_user(st, "mom")
+    dad = ops.add_user(st, "dad")
+    ops.revoke_user(st, "dad")
+    for srv in ("s1", "s2"):
+        x = json.dumps(render.xray_server_config(st, srv))
+        assert dad["uuid"] not in x and st.users["mom"]["uuid"] in x
+        awg = render.awg_server_conf(st, srv)
+        assert dad["awg"][srv]["public_key"] not in awg
+        ag = render.agent_config(st, srv)
+        assert dad["diag_token"] not in ag["tokens"] and "dad" not in ag["users"]
+    with pytest.raises(StateError):
+        ops.revoke_user(st, "dad")
+    with pytest.raises(StateError):
+        profiles.build(st, "dad")
+
+
+def test_rotation_changes_credentials_keeps_ip(st):
+    u = ops.add_user(st, "mom")
+    old = json.loads(json.dumps(u))
+    ops.rotate_user(st, "mom")
+    new = st.users["mom"]
+    assert new["uuid"] != old["uuid"] and new["diag_token"] != old["diag_token"]
+    assert new["awg"]["s1"]["private_key"] != old["awg"]["s1"]["private_key"]
+    assert new["awg"]["s1"]["ip"] == old["awg"]["s1"]["ip"]
+
+
+def test_cost_tracking(st):
+    assert ops.monthly_cost(st) == pytest.approx(8.59)
+
+
+# ------------------------------------------------------------------ render
+def test_xray_config_is_valid(st, tmp_path):
+    if not Path(XRAY).exists():
+        pytest.skip("xray binary not available")
+    ops.add_user(st, "mom")
+    cfg = render.xray_server_config(st, "s1")
+    # use a temp socket path the test user can create
+    s = json.dumps(cfg).replace(render.XHTTP_SOCKET, str(tmp_path / "x.sock"))
+    p = tmp_path / "x.json"
+    p.write_text(s)
+    r = subprocess.run([XRAY, "run", "-test", "-c", str(p)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_xray_privacy_and_safety_settings(st):
+    cfg = render.xray_server_config(st, "s1")
+    assert cfg["log"]["access"] == "none" and cfg["log"]["loglevel"] == "none" and cfg["log"]["dnsLog"] is False
+    rules = cfg["routing"]["rules"]
+    outs = [r["outboundTag"] for r in rules]
+    assert {"protocol": ["bittorrent"], "outboundTag": "block"} in rules
+    assert any(r.get("ip") == render.PRIVATE_NETS and r["outboundTag"] == "block" for r in rules)
+    assert any(r.get("ip") == ["198.51.100.10"] and r["outboundTag"] == "block" for r in rules)
+    # diagnostic routes must come before the probe-user block rule
+    assert outs.index("diag-reality-tcp") < outs.index("block")
+    api = next(i for i in cfg["inbounds"] if i["tag"] == "api")
+    assert api["listen"] == "127.0.0.1"
+
+
+def test_vless_links(st):
+    u = ops.add_user(st, "mom")
+    links = render.vless_links(st, "mom")
+    assert [r for r, _ in links] == ["S1-Main", "S2-Main", "S1-Backup", "S2-Backup"]
+    for remark, link in links:
+        p = urllib.parse.urlparse(link)
+        q = dict(urllib.parse.parse_qsl(p.query))
+        assert p.scheme == "vless" and p.username == u["uuid"] and p.port == 443
+        assert q["security"] == "reality" and q["fp"] == "chrome" and q["pbk"] and q["sid"]
+        if "Main" in remark:
+            assert q["flow"] == "xtls-rprx-vision" and q["type"] == "tcp"
+        else:
+            assert q["type"] == "xhttp" and q["path"].startswith("/")
+
+
+def test_awg_client_server_consistency(st):
+    ops.add_user(st, "mom")
+    server = render.awg_server_conf(st, "s1")
+    client = render.awg_client_conf(st, "mom", "s1")
+    for k in ("S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4"):
+        sv = re.search(rf"^{k} = (.+)$", server, re.M).group(1)
+        cv = re.search(rf"^{k} = (.+)$", client, re.M).group(1)
+        assert sv == cv, k
+    assert f"Endpoint = 198.51.100.10:{st.servers['s1']['awg']['port']}" in client
+    assert keys.wg_public_from_private(re.search(r"^PrivateKey = (.+)$", server, re.M).group(1)) \
+        == re.search(r"^PublicKey = (.+)$", client, re.M).group(1)
+
+
+def test_server_env_has_all_template_vars(st):
+    env = render.server_env(st, "s1")
+    tmpl = (ROOT / "server/lib/nftables.conf.tmpl").read_text()
+    for var in set(re.findall(r"@([A-Z_]+)@", tmpl)) - {"WAN_IF"}:
+        assert f"{var}=" in env, var
+
+
+# ------------------------------------------------------------------ profiles
+def test_profile_package(st):
+    ops.add_user(st, "mom")
+    d = profiles.build(st, "mom")
+    names = {p.name for p in d.iterdir()}
+    assert {"1-instructions-ios-fa.txt", "2-config-import.txt", "3-test-link-fa.txt",
+            "awg-S1.conf", "awg-S2.conf", "onboarding.html"} <= names
+    for p in d.iterdir():
+        assert stat.S_IMODE(p.stat().st_mode) == 0o600
+    assert not str(d).startswith(str(ROOT)), "profiles must never be written inside the repo"
+    assert "http://203.0.113.10/t/" in (d / "3-test-link-fa.txt").read_text()
+    imp = (d / "2-config-import.txt").read_text().strip().splitlines()
+    assert len(imp) == 4 and all(l.startswith("vless://") for l in imp)
+
+
+# ------------------------------------------------------------------ backup
+def test_backup_roundtrip(st, tmp_path, monkeypatch):
+    if not shutil.which("age-keygen"):
+        pytest.skip("age not installed")
+    ident = tmp_path / "id.txt"
+    subprocess.run(["age-keygen", "-o", str(ident)], check=True, capture_output=True)
+    rcpt = [l.split(": ")[1] for l in ident.read_text().splitlines() if l.startswith("# public key")][0]
+    st.config["admin"]["age_recipient"] = rcpt
+    ops.add_user(st, "mom")
+    f = backup.create(st, tmp_path / "bk")
+    assert b"PrivateKey" not in f.read_bytes() and st.users["mom"]["uuid"].encode() not in f.read_bytes()
+    target = tmp_path / "restored"
+    backup.restore(f, ident, target=target)
+    restored = State.load(target)
+    assert restored.users["mom"]["uuid"] == st.users["mom"]["uuid"]
+    assert restored.servers["s1"]["xray"]["reality"]["private_key"] == st.servers["s1"]["xray"]["reality"]["private_key"]
+    with pytest.raises(StateError):
+        backup.restore(f, ident, target=target)
+
+
+# ------------------------------------------------------------------ agent
+def test_report_sanitizer_drops_unknown_fields():
+    raw = {"latency": {"median": 120, "p95": 300, "samples": 15, "failures": 0},
+           "download_mbps": 12.5, "upload_mbps": 3.1, "stability": {"loss_pct": 0, "attempts": 40, "ok": 40},
+           "network_type_user": "cellular", "client": {"ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X)",
+                                                       "os": "iOS 18.1"},
+           "visited": ["https://secret.example"], "started_at": "2026-12-02T10:00:00Z<script>"}
+    r = vpn_agent.sanitize_report(raw)
+    assert "visited" not in json.dumps(r)
+    assert r["started_at"] == "" and r["verdict"] == "GOOD" and r["client"]["os"] == "iOS 18.1"
+
+
+@pytest.mark.parametrize("lat,loss,dl,want", [(None, 0, 10, "FAILED"), (100, 30, 10, "POOR"),
+                                               (100, 0, 0.1, "POOR"), (800, 0, 10, "FAIR"), (100, 1, 10, "GOOD")])
+def test_verdicts(lat, loss, dl, want):
+    r = vpn_agent.sanitize_report({"latency": {"median": lat, "samples": 0 if lat is None else 10},
+                                   "stability": {"loss_pct": loss}, "download_mbps": dl})
+    assert r["verdict"] == want
+
+
+# ------------------------------------------------------------------ repository hygiene
+def test_no_secrets_committed_to_repo():
+    pat = re.compile(r"(PrivateKey\s*=\s*[A-Za-z0-9+/]{43}=|AGE-SECRET-KEY-1[0-9A-Z]{20,}|"
+                     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b\d{8,10}:[A-Za-z0-9_-]{35}\b)")
+    # every file git would track (committed + untracked-but-not-ignored)
+    listed = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=ROOT,
+                            capture_output=True, text=True)
+    files = [ROOT / f for f in listed.stdout.splitlines()] if listed.returncode == 0 else list(ROOT.rglob("*"))
+    for p in files:
+        if p.is_file() and ".git" not in p.parts and p.suffix not in (".pyc",):
+            try:
+                txt = p.read_text(errors="ignore")
+            except OSError:
+                continue
+            assert not pat.search(txt), f"possible secret in {p}"
+
+
+def test_gitignore_blocks_state():
+    gi = (ROOT / ".gitignore").read_text()
+    for must in (".vpnctl/", "*.age", "generated/", "*.conf.local", "id.txt"):
+        assert must in gi

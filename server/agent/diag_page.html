@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>تست اتصال</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: -apple-system, system-ui, "Vazirmatn", Tahoma, sans-serif; margin: 0; padding: 20px;
+         font-size: 20px; line-height: 1.7; text-align: center; background: Canvas; color: CanvasText; }
+  .card { max-width: 520px; margin: 0 auto; }
+  h1 { font-size: 26px; margin: 8px 0 16px; }
+  button { display: block; width: 100%; font-size: 22px; padding: 18px; margin: 12px 0; border-radius: 16px;
+           border: 0; font-family: inherit; color: #fff; background: #1a73e8; }
+  button.alt { background: #0b8043; } button.ghost { background: #757575; }
+  .big { font-size: 64px; margin: 8px 0; }
+  .bar { height: 14px; background: #ddd; border-radius: 7px; overflow: hidden; margin: 16px 0; }
+  .bar > div { height: 100%; width: 0; background: #1a73e8; transition: width .4s; }
+  .muted { color: #888; font-size: 15px; }
+  .hidden { display: none; }
+  table { width: 100%; font-size: 17px; border-collapse: collapse; margin-top: 12px; }
+  td { padding: 6px; border-bottom: 1px solid #8884; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div id="step-ask">
+    <div class="big">📶</div>
+    <h1>الان اینترنت گوشی شما از کجاست؟</h1>
+    <button class="alt" onclick="start('cellular')">اینترنت سیم‌کارت (موبایل)</button>
+    <button onclick="start('wifi')">وای‌فای</button>
+    <button class="ghost" onclick="start('unknown')">نمی‌دانم</button>
+  </div>
+
+  <div id="step-run" class="hidden">
+    <div class="big">⏳</div>
+    <h1>در حال تست…</h1>
+    <p>لطفاً این صفحه را باز نگه دارید.<br>حدود ۱ دقیقه طول می‌کشد.</p>
+    <div class="bar"><div id="bar"></div></div>
+    <p id="phase" class="muted"></p>
+  </div>
+
+  <div id="step-done" class="hidden">
+    <div class="big" id="done-icon">✅</div>
+    <h1 id="done-title">تمام شد. ممنون!</h1>
+    <p id="done-text">نتیجه ارسال شد. می‌توانید این صفحه را ببندید.</p>
+    <table id="summary"></table>
+    <button id="retry" class="hidden" onclick="sendReport()">ارسال دوباره</button>
+  </div>
+  <p class="muted" dir="ltr">server __SERVER__ · __TRANSPORT__</p>
+</div>
+<script>
+"use strict";
+const TOKEN = "__TOKEN__";
+const PAGE_VERSION = "1.0.0";
+const R = { latency: {}, stability: {}, errors: [], page_version: PAGE_VERSION };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const $ = id => document.getElementById(id);
+let progress = 0;
+function setProgress(p, label) { progress = p; $("bar").style.width = p + "%"; if (label) $("phase").textContent = label; }
+function pct(arr, p) { if (!arr.length) return null; const s = [...arr].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor(p * (s.length - 1)))]; }
+
+async function timedFetch(url, opts = {}, timeoutMs = 8000) {
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), timeoutMs);
+  const t0 = performance.now();
+  try { const r = await fetch(url, { cache: "no-store", ...opts, signal: ctl.signal });
+        const b = await r.arrayBuffer(); if (!r.ok) throw new Error("HTTP " + r.status);
+        return { ms: performance.now() - t0, bytes: b.byteLength }; }
+  finally { clearTimeout(t); }
+}
+
+function clientInfo() {
+  const ua = navigator.userAgent;
+  let os = "unknown", m;
+  if ((m = ua.match(/iPhone OS (\d+)_(\d+)(?:_(\d+))?/))) os = "iOS " + m[1] + "." + m[2] + (m[3] ? "." + m[3] : "");
+  else if ((m = ua.match(/iPad.*OS (\d+)_(\d+)/))) os = "iPadOS " + m[1] + "." + m[2];
+  else if ((m = ua.match(/Android (\d+(\.\d+)?)/))) os = "Android " + m[1];
+  let browser = /CriOS/.test(ua) ? "Chrome iOS" : /FxiOS/.test(ua) ? "Firefox iOS" :
+    /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "other";
+  return { ua, os, browser, tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "", lang: navigator.language || "" };
+}
+
+async function latencyTest() {
+  const times = []; let failures = 0;
+  for (let i = 0; i < 15; i++) {
+    try { times.push((await timedFetch("/api/ping?i=" + i + "&r=" + Math.random(), {}, 5000)).ms); }
+    catch (e) { failures++; }
+    setProgress(2 + i, "سرعت پاسخ…");
+  }
+  const diffs = times.slice(1).map((t, i) => Math.abs(t - times[i]));
+  R.latency = { median: pct(times, 0.5), p95: pct(times, 0.95), min: times.length ? Math.min(...times) : null,
+                max: times.length ? Math.max(...times) : null,
+                jitter: diffs.length ? diffs.reduce((a, b) => a + b, 0) / diffs.length : null,
+                samples: times.length, failures };
+}
+
+async function downloadTest() {
+  let size = 256 * 1024, best = null, total = 0;
+  for (let i = 0; i < 6; i++) {
+    try { const r = await timedFetch("/api/down?bytes=" + size + "&r=" + Math.random(), {}, 20000);
+          total += r.bytes; best = (r.bytes * 8 / 1e6) / (r.ms / 1000);
+          if (r.ms > 2500 || size >= 8 * 1024 * 1024) break; size *= 2; }
+    catch (e) { R.errors.push("download: " + e.message); break; }
+    setProgress(20 + i * 4, "سرعت دانلود…");
+  }
+  R.download_mbps = best; R.download_bytes = total;
+}
+
+async function uploadTest() {
+  let size = 128 * 1024, best = null, total = 0;
+  for (let i = 0; i < 5; i++) {
+    try { const body = new Uint8Array(size); crypto.getRandomValues(body.subarray(0, Math.min(size, 65536)));
+          const r = await timedFetch("/api/up?r=" + Math.random(), { method: "POST", body }, 20000);
+          total += size; best = (size * 8 / 1e6) / (r.ms / 1000);
+          if (r.ms > 2500 || size >= 4 * 1024 * 1024) break; size *= 2; }
+    catch (e) { R.errors.push("upload: " + e.message); break; }
+    setProgress(45 + i * 4, "سرعت آپلود…");
+  }
+  R.upload_mbps = best; R.upload_bytes = total;
+}
+
+async function stabilityTest(seconds) {
+  const times = []; let attempts = 0, ok = 0, lastOk = performance.now(), maxGap = 0;
+  const t0 = performance.now();
+  while ((performance.now() - t0) / 1000 < seconds) {
+    attempts++;
+    try { times.push((await timedFetch("/api/ping?s=" + attempts + "&r=" + Math.random(), {}, 3000)).ms); ok++;
+          const now = performance.now(); maxGap = Math.max(maxGap, now - lastOk); lastOk = now; }
+    catch (e) { /* counted as loss */ }
+    setProgress(65 + Math.min(30, (performance.now() - t0) / 1000 / seconds * 30), "پایداری اتصال…");
+    await sleep(1000);
+  }
+  R.stability = { duration_s: (performance.now() - t0) / 1000, attempts, ok,
+                  loss_pct: attempts ? (attempts - ok) * 100 / attempts : null, p95_ms: pct(times, 0.95), max_gap_ms: maxGap };
+}
+
+function word(v, good, fair, lowerIsBetter) {
+  if (v === null || v === undefined) return "—";
+  const g = lowerIsBetter ? v <= good : v >= good, f = lowerIsBetter ? v <= fair : v >= fair;
+  return g ? "خوب" : f ? "متوسط" : "ضعیف";
+}
+
+function showSummary() {
+  const rows = [
+    ["پاسخ‌دهی", word(R.latency.median, 300, 700, true), R.latency.median ? Math.round(R.latency.median) + " ms" : "—"],
+    ["دانلود", word(R.download_mbps, 5, 1, false), R.download_mbps ? R.download_mbps.toFixed(1) + " Mbps" : "—"],
+    ["آپلود", word(R.upload_mbps, 2, 0.5, false), R.upload_mbps ? R.upload_mbps.toFixed(1) + " Mbps" : "—"],
+    ["پایداری", word(R.stability.loss_pct, 2, 10, true), R.stability.loss_pct !== null ? Math.round(R.stability.loss_pct) + "% loss" : "—"],
+  ];
+  $("summary").innerHTML = rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td><td dir="ltr">${r[2]}</td></tr>`).join("");
+}
+
+async function sendReport() {
+  $("retry").classList.add("hidden");
+  for (let i = 0; i < 3; i++) {
+    try { const r = await fetch("/api/report/" + TOKEN, { method: "POST", cache: "no-store",
+              headers: { "Content-Type": "application/json" }, body: JSON.stringify(R) });
+          if (r.ok) { $("done-icon").textContent = "✅"; $("done-title").textContent = "تمام شد. ممنون!";
+                      $("done-text").textContent = "نتیجه ارسال شد. می‌توانید این صفحه را ببندید."; return; } }
+    catch (e) {}
+    await sleep(2000);
+  }
+  $("done-icon").textContent = "⚠️"; $("done-title").textContent = "نتیجه ارسال نشد";
+  $("done-text").textContent = "لطفاً از همین صفحه عکس (اسکرین‌شات) بگیرید و بفرستید.";
+  $("retry").classList.remove("hidden");
+}
+
+async function start(networkType) {
+  R.network_type_user = networkType; R.client = clientInfo(); R.started_at = new Date().toISOString();
+  $("step-ask").classList.add("hidden"); $("step-run").classList.remove("hidden");
+  try { await latencyTest(); } catch (e) { R.errors.push("latency: " + e.message); }
+  try { await downloadTest(); } catch (e) { R.errors.push("download: " + e.message); }
+  try { await uploadTest(); } catch (e) { R.errors.push("upload: " + e.message); }
+  try { await stabilityTest(40); } catch (e) { R.errors.push("stability: " + e.message); }
+  R.finished_at = new Date().toISOString(); setProgress(100, "");
+  $("step-run").classList.add("hidden"); $("step-done").classList.remove("hidden");
+  showSummary(); await sendReport();
+}
+</script>
+</body>
+</html>

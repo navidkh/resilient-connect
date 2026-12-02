@@ -1,0 +1,7 @@
+[Unit]
+Description=resilient-connect daily report
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/vpn-agent/vpn_agent.py report
+StateDirectory=vpn-agent

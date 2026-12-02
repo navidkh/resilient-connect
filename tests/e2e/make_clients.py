@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Build client configs FROM THE SAME vless:// links a user imports into Hiddify.
+This verifies the link format end to end, not just the server config."""
+import json
+import sys
+import urllib.parse
+from pathlib import Path
+
+work, state = Path(sys.argv[1]), Path(sys.argv[2])
+PORTS = {"mom": (21080, 21081), "dad": (21082, 21083)}
+
+
+def parse(link):
+    p = urllib.parse.urlparse(link)
+    q = dict(urllib.parse.parse_qsl(p.query))
+    return p, q
+
+
+for user, (sb_port, xh_port) in PORTS.items():
+    lines = (state / "out" / "users" / user / "2-config-import.txt").read_text().split()
+    main = next(l for l in lines if l.endswith("#S1-Main"))
+    backup = next(l for l in lines if l.endswith("#S1-Backup"))
+
+    p, q = parse(main)
+    sb = {"log": {"level": "warn"},
+          "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": sb_port}],
+          "outbounds": [{"type": "vless", "server": p.hostname, "server_port": p.port, "uuid": p.username,
+                         "flow": q["flow"],
+                         "tls": {"enabled": True, "server_name": q["sni"],
+                                 "utls": {"enabled": True, "fingerprint": q["fp"]},
+                                 "reality": {"enabled": True, "public_key": q["pbk"], "short_id": q["sid"]}}}]}
+    (work / f"sb-{user}.json").write_text(json.dumps(sb, indent=1))
+
+    p, q = parse(backup)
+    xh = {"log": {"loglevel": "warning"},
+          "inbounds": [{"listen": "127.0.0.1", "port": xh_port, "protocol": "socks", "settings": {"udp": True}}],
+          "outbounds": [{"protocol": "vless",
+                         "settings": {"vnext": [{"address": p.hostname, "port": p.port,
+                                                 "users": [{"id": p.username, "encryption": "none"}]}]},
+                         "streamSettings": {"network": "xhttp", "security": "reality",
+                                            "xhttpSettings": {"path": q["path"], "mode": q.get("mode", "auto")},
+                                            "realitySettings": {"serverName": q["sni"], "fingerprint": q["fp"],
+                                                                "publicKey": q["pbk"], "shortId": q["sid"]}}}]}
+    (work / f"xh-{user}.json").write_text(json.dumps(xh, indent=1))
+print("client configs written")

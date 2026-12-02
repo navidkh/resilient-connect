@@ -1,0 +1,23 @@
+[project]
+name = "vpnctl"
+version = "1.0.0"
+description = "Administrator CLI for the resilient-connect private connectivity system"
+requires-python = ">=3.10"
+dependencies = ["cryptography>=41"]
+
+[project.optional-dependencies]
+qr = ["segno>=1.5"]
+test = ["pytest>=8", "segno>=1.5"]
+
+[project.scripts]
+vpnctl = "vpnctl.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["vpnctl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]

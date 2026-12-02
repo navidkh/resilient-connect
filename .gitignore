@@ -1,0 +1,23 @@
+# Never commit credentials, keys, client profiles, backups or generated server configs.
+.vpnctl/
+state/
+out/
+generated/
+*.age
+*.key
+*.pem
+id.txt
+*identity*.txt
+*.conf.local
+.env
+*.env.local
+
+# Python / tooling
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.venv/
+tests/e2e/.work/

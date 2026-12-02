@@ -1,0 +1,11 @@
+[Unit]
+Description=resilient-connect health checks
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/vpn-agent/vpn_agent.py check
+SuccessExitStatus=2
+StateDirectory=vpn-agent
+StateDirectoryMode=0700
+TimeoutStartSec=180

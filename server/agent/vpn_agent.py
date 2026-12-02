@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""vpn-agent: on-server diagnostics endpoint, health checks, alerts and reporting.
+
+Standard library only (runs on stock Ubuntu 24.04 python3).
+
+Subcommands
+  serve    - diagnostic web endpoint, reachable ONLY through the VPN tunnel
+  check    - run health checks, write status.json, send alerts on state changes
+  report   - send the daily summary
+  export   - print status + activity + field reports as JSON (used by vpnctl)
+  probe    - run a single REALITY probe (debugging)
+
+Privacy: no destinations, URLs or DNS queries are ever recorded. Client IP addresses
+are used transiently (ASN lookup) and never stored.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import html
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VERSION = "1.0.0"
+CONFIG = Path(os.environ.get("VPN_AGENT_CONFIG", "/etc/vpn-agent/agent.json"))
+STATE_DIR = Path(os.environ.get("VPN_AGENT_STATE", "/var/lib/vpn-agent"))
+XRAY_BIN = os.environ.get("XRAY_BIN", "/usr/local/bin/xray")
+AWG_BIN = os.environ.get("AWG_BIN", "awg")
+PAGE = Path(__file__).with_name("diag_page.html")
+MAX_UP = 30 * 1024 * 1024
+MAX_DOWN = 30 * 1024 * 1024
+MAX_REPORT = 32 * 1024
+_CHUNK = os.urandom(64 * 1024)
+
+
+def utcnow() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def load_config() -> dict:
+    return json.loads(CONFIG.read_text())
+
+
+class LiveConfig:
+    """Config that reloads itself when agent.json changes (revocations apply without restart)."""
+
+    def __init__(self):
+        self._mtime = 0.0
+        self._cfg: dict = {}
+        self._lock = threading.Lock()
+
+    def get(self) -> dict:
+        with self._lock:
+            try:
+                m = CONFIG.stat().st_mtime
+                if m != self._mtime:
+                    self._cfg, self._mtime = load_config(), m
+            except (OSError, ValueError) as e:
+                print(f"config reload failed, keeping previous: {e}", file=sys.stderr)
+            return self._cfg
+
+
+LIVE = LiveConfig()
+
+
+# =============================================================== storage
+def db() -> sqlite3.Connection:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(STATE_DIR / "agent.db", timeout=10)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.executescript("""
+    CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, received_at TEXT, server TEXT,
+        user TEXT, transport TEXT, data TEXT);
+    CREATE TABLE IF NOT EXISTS checks(id INTEGER PRIMARY KEY, at TEXT, overall TEXT, data TEXT);
+    CREATE TABLE IF NOT EXISTS activity(user TEXT, protocol TEXT, last_seen TEXT, bytes_total INTEGER,
+        last_counter INTEGER, PRIMARY KEY(user, protocol));
+    CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+    """)
+    return con
+
+
+def kv_get(con, k, default=None):
+    r = con.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+    return json.loads(r[0]) if r else default
+
+
+def kv_set(con, k, v):
+    con.execute("INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)", (k, json.dumps(v)))
+    con.commit()
+
+
+# =============================================================== alerts
+def send_alert(cfg: dict, text: str) -> bool:
+    a = cfg.get("alerts", {})
+    backend = a.get("backend", "none")
+    text = f"[{cfg.get('server')}] {text}"
+    try:
+        if backend == "telegram" and a.get("telegram_bot_token"):
+            body = urllib.parse.urlencode({"chat_id": a["telegram_chat_id"], "text": text,
+                                           "disable_web_page_preview": "true"}).encode()
+            urllib.request.urlopen(f"https://api.telegram.org/bot{a['telegram_bot_token']}/sendMessage",
+                                   data=body, timeout=15)
+        elif backend == "ntfy" and a.get("ntfy_url"):
+            urllib.request.urlopen(urllib.request.Request(a["ntfy_url"], data=text.encode(), method="POST"),
+                                   timeout=15)
+        elif backend == "webhook" and a.get("webhook_url"):
+            req = urllib.request.Request(a["webhook_url"], data=json.dumps({"text": text}).encode(),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            urllib.request.urlopen(req, timeout=15)
+        else:
+            print("ALERT (no backend configured):", text, file=sys.stderr)
+            return False
+        return True
+    except Exception as e:  # alerts must never crash checks
+        print(f"alert delivery failed: {e}", file=sys.stderr)
+        return False
+
+
+# =============================================================== ASN lookup (transient IP use)
+def asn_for_ip(ip: str) -> dict | None:
+    """Team Cymru DNS lookup. Returns {asn, name, cc}; the IP itself is never stored."""
+    try:
+        addr = ipaddress.ip_address(ip)
+        if addr.is_private or addr.is_loopback:
+            return None
+        if addr.version != 4:
+            return None
+        rev = ".".join(reversed(ip.split(".")))
+        out = subprocess.run(["dig", "+short", "TXT", f"{rev}.origin.asn.cymru.com"],
+                             capture_output=True, text=True, timeout=6).stdout.strip().strip('"')
+        if not out:
+            return None
+        asn = out.split("|")[0].strip().split()[0]
+        cc = out.split("|")[2].strip() if out.count("|") >= 2 else ""
+        name_out = subprocess.run(["dig", "+short", "TXT", f"AS{asn}.asn.cymru.com"],
+                                  capture_output=True, text=True, timeout=6).stdout.strip().strip('"')
+        name = name_out.split("|")[-1].strip() if name_out else ""
+        return {"asn": int(asn), "name": name, "cc": cc}
+    except Exception:
+        return None
+
+
+def xray_online_ips(cfg: dict, user: str) -> list[str]:
+    try:
+        out = subprocess.run([XRAY_BIN, "api", "statsonlineiplist", f"--server={cfg['xray_api']}",
+                              "-email", user], capture_output=True, text=True, timeout=5).stdout
+        data = json.loads(out or "{}")
+        ips = data.get("ips") or {}
+        return list(ips.keys()) if isinstance(ips, dict) else [i.get("ip") for i in ips if i.get("ip")]
+    except Exception:
+        return []
+
+
+def awg_endpoint_for(cfg: dict, tunnel_ip: str) -> str | None:
+    try:
+        out = subprocess.run([AWG_BIN, "show", cfg["awg_interface"], "dump"], capture_output=True,
+                             text=True, timeout=5).stdout.splitlines()[1:]
+        for line in out:
+            f = line.split("\t")
+            if len(f) >= 4 and f[3].split("/")[0] == tunnel_ip and f[2] not in ("(none)", ""):
+                return f[2].rsplit(":", 1)[0].strip("[]")
+    except Exception:
+        pass
+    return None
+
+
+# =============================================================== diagnostic HTTP endpoint
+_rate: dict[str, list[float]] = {}
+_rate_lock = threading.Lock()
+
+
+def rate_ok(key: str, limit: int, window: float) -> bool:
+    t = time.time()
+    with _rate_lock:
+        hist = [x for x in _rate.get(key, []) if t - x < window]
+        if len(hist) >= limit:
+            _rate[key] = hist
+            return False
+        hist.append(t)
+        _rate[key] = hist
+        return True
+
+
+def _num(v, lo=0.0, hi=1e7):
+    try:
+        f = float(v)
+        return max(lo, min(hi, f)) if f == f else None
+    except (TypeError, ValueError):
+        return None
+
+
+def sanitize_report(raw: dict) -> dict:
+    """Whitelist report fields; everything else is dropped."""
+    out: dict = {}
+    lat = raw.get("latency") or {}
+    out["latency_ms"] = {k: _num(lat.get(k), 0, 60000) for k in ("median", "p95", "min", "max", "jitter")}
+    out["latency_ms"]["samples"] = int(_num(lat.get("samples"), 0, 1000) or 0)
+    out["latency_ms"]["failures"] = int(_num(lat.get("failures"), 0, 1000) or 0)
+    out["download_mbps"] = _num(raw.get("download_mbps"), 0, 10000)
+    out["upload_mbps"] = _num(raw.get("upload_mbps"), 0, 10000)
+    out["download_bytes"] = int(_num(raw.get("download_bytes"), 0, 1e9) or 0)
+    out["upload_bytes"] = int(_num(raw.get("upload_bytes"), 0, 1e9) or 0)
+    stab = raw.get("stability") or {}
+    out["stability"] = {k: _num(stab.get(k), 0, 1e6) for k in
+                        ("duration_s", "attempts", "ok", "loss_pct", "p95_ms", "max_gap_ms")}
+    nt = str(raw.get("network_type_user", "unknown"))
+    out["network_type_user"] = nt if nt in ("cellular", "wifi", "unknown") else "unknown"
+    cl = raw.get("client") or {}
+    out["client"] = {
+        "user_agent": str(cl.get("ua", ""))[:300],
+        "os": str(cl.get("os", ""))[:60],
+        "browser": str(cl.get("browser", ""))[:60],
+        "timezone": str(cl.get("tz", ""))[:60],
+        "language": str(cl.get("lang", ""))[:20],
+    }
+    for k in ("started_at", "finished_at"):
+        v = str(raw.get(k, ""))[:40]
+        out[k] = v if re.match(r"^[0-9T:\.\-+Z]*$", v) else ""
+    out["errors"] = [str(e)[:200] for e in (raw.get("errors") or [])[:10]]
+    out["page_version"] = str(raw.get("page_version", ""))[:20]
+    out["verdict"] = verdict(out)
+    return out
+
+
+def verdict(r: dict) -> str:
+    lat = r["latency_ms"].get("median")
+    loss = r["stability"].get("loss_pct")
+    dl = r.get("download_mbps")
+    if lat is None or r["latency_ms"]["samples"] == 0:
+        return "FAILED"
+    if (loss or 0) > 20 or (dl is not None and dl < 0.3):
+        return "POOR"
+    if (loss or 0) > 5 or lat > 600 or (dl is not None and dl < 2):
+        return "FAIR"
+    return "GOOD"
+
+
+class DiagHandler(BaseHTTPRequestHandler):
+    server_version = "nginx"  # do not advertise software
+    sys_version = ""
+    transport = "unknown"
+
+    @property
+    def cfg(self) -> dict:
+        return LIVE.get()
+
+    def log_message(self, fmt, *args):  # no request logging (privacy)
+        pass
+
+    def _send(self, code, body: bytes, ctype="text/html; charset=utf-8", extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline'")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _user_for_token(self, token: str) -> str | None:
+        return self.cfg.get("tokens", {}).get(token)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if path == "/healthz":
+            return self._send(200, f"ok {self.cfg.get('server')} {self.transport}\n".encode(), "text/plain")
+        if path == "/api/ping":
+            return self._send(200, b"1", "text/plain")
+        if path == "/api/down":
+            n = int(_num(qs.get("bytes", ["1048576"])[0], 1, MAX_DOWN) or 1)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(n))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            sent = 0
+            try:
+                while sent < n:
+                    chunk = _CHUNK[: min(len(_CHUNK), n - sent)]
+                    self.wfile.write(chunk)
+                    sent += len(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        m = re.match(r"^/t/([A-Za-z0-9_\-]{8,64})$", path)
+        if m:
+            user = self._user_for_token(m.group(1))
+            if not user:
+                return self._send(404, _simple_page("این لینک معتبر نیست.", "This link is not valid."))
+            page = PAGE.read_text(encoding="utf-8")
+            page = page.replace("__TOKEN__", m.group(1)).replace("__SERVER__", html.escape(self.cfg["server"]))
+            page = page.replace("__TRANSPORT__", self.transport)
+            return self._send(200, page.encode())
+        if path == "/":
+            return self._send(200, _simple_page("وصل هستید ✅ برای تست کامل از لینک شخصی خود استفاده کنید.",
+                                                "Connected. Use your personal test link for a full test."))
+        return self._send(404, b"not found", "text/plain")
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        length = int(self.headers.get("Content-Length") or 0)
+        if path == "/api/up":
+            if length > MAX_UP:
+                return self._send(413, b"too large", "text/plain")
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            return self._send(200, b'{"ok":true}', "application/json")
+        m = re.match(r"^/api/report/([A-Za-z0-9_\-]{8,64})$", path)
+        if m:
+            user = self._user_for_token(m.group(1))
+            if not user:
+                return self._send(404, b'{"ok":false}', "application/json")
+            if length > MAX_REPORT or not rate_ok("rep:" + user, 30, 3600):
+                return self._send(429, b'{"ok":false}', "application/json")
+            try:
+                raw = json.loads(self.rfile.read(length) or b"{}")
+            except ValueError:
+                return self._send(400, b'{"ok":false}', "application/json")
+            rep = sanitize_report(raw)
+            rep.update(received_at=utcnow(), server=self.cfg["server"], transport=self.transport, user=user,
+                       measured_from="client-device-through-tunnel")
+            # identity cross-check and network operator (ASN) - IP used transiently only
+            client_ip = None
+            if self.transport == "awg":
+                src = self.client_address[0]
+                rep["tunnel_identity_match"] = self.cfg.get("awg_ips", {}).get(src) == user
+                client_ip = awg_endpoint_for(self.cfg, src)
+            else:
+                ips = xray_online_ips(self.cfg, user)
+                client_ip = ips[0] if len(ips) == 1 else None
+                rep["concurrent_client_ips"] = len(ips)
+            rep["client_network"] = asn_for_ip(client_ip) if (client_ip and self.cfg.get("asn_lookup")) else None
+            con = db()
+            con.execute("INSERT INTO reports(received_at, server, user, transport, data) VALUES(?,?,?,?,?)",
+                        (rep["received_at"], rep["server"], user, self.transport, json.dumps(rep)))
+            con.commit()
+            net = rep["client_network"] or {}
+            send_alert(self.cfg, (
+                f"Field test from '{user}' via {self.transport}: {rep['verdict']} | "
+                f"latency {rep['latency_ms'].get('median')} ms, down {rep['download_mbps']} Mbit/s, "
+                f"up {rep['upload_mbps']} Mbit/s, loss {rep['stability'].get('loss_pct')}% | "
+                f"network: {net.get('name') or 'unknown'} (AS{net.get('asn', '?')}, {net.get('cc', '?')}) "
+                f"user-said={rep['network_type_user']} | {rep['client']['os']}"))
+            return self._send(200, json.dumps({"ok": True, "verdict": rep["verdict"]}).encode(),
+                              "application/json")
+        return self._send(404, b"not found", "text/plain")
+
+
+def _simple_page(fa: str, en: str) -> bytes:
+    return (f'<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<body style="font-family:system-ui;font-size:22px;padding:24px;text-align:center">'
+            f'<p>{html.escape(fa)}</p><p dir="ltr" style="color:#777;font-size:14px">{html.escape(en)}</p>'
+            f'</body></html>').encode()
+
+
+def serve(cfg: dict) -> None:
+    servers = []
+    for lst in cfg["listeners"]:
+        handler = type(f"H_{lst['transport']}", (DiagHandler,), {"transport": lst["transport"]})
+        for attempt in range(30):  # the AWG address may appear a little after boot
+            try:
+                httpd = ThreadingHTTPServer((lst["host"], lst["port"]), handler)
+                break
+            except OSError as e:
+                print(f"waiting for {lst['host']}:{lst['port']}: {e}", file=sys.stderr)
+                time.sleep(2)
+        else:
+            print(f"giving up on listener {lst}", file=sys.stderr)
+            continue
+        httpd.daemon_threads = True
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        servers.append(httpd)
+        print(f"diag listener {lst['transport']} on {lst['host']}:{lst['port']}", flush=True)
+    if not servers:
+        sys.exit(1)
+    while True:
+        time.sleep(3600)
+
+
+# =============================================================== REALITY probe
+def _socks5_http_get(proxy_port: int, host: str, port: int, path: str, timeout=10.0) -> str:
+    s = socket.create_connection(("127.0.0.1", proxy_port), timeout=timeout)
+    try:
+        s.sendall(b"\x05\x01\x00")
+        if s.recv(2) != b"\x05\x00":
+            raise RuntimeError("socks auth failed")
+        s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(host) + struct.pack(">H", port))
+        rep = s.recv(10)
+        if len(rep) < 2 or rep[1] != 0:
+            raise RuntimeError("socks connect failed")
+        s.sendall(f"GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n".encode())
+        data = b""
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        return data.decode(errors="replace")
+    finally:
+        s.close()
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def reality_probe(p: dict, transport: str = "tcp", diag_ip: str = "203.0.113.10") -> dict:
+    """End-to-end check: real REALITY handshake + VLESS auth + routing to the diag endpoint."""
+    port = _free_port()
+    stream = {"network": "raw" if transport == "tcp" else "xhttp", "security": "reality",
+              "realitySettings": {"serverName": p["sni"], "fingerprint": "chrome",
+                                  "publicKey": p["public_key"], "shortId": p["short_id"]}}
+    user = {"id": p["uuid"], "encryption": "none"}
+    if transport == "tcp":
+        user["flow"] = "xtls-rprx-vision"
+    else:
+        stream["xhttpSettings"] = {"path": p["xhttp_path"], "mode": "auto"}
+    conf = {"log": {"loglevel": "none"},
+            "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": {"udp": False}}],
+            "outbounds": [{"protocol": "vless", "settings": {"vnext": [
+                {"address": p["host"], "port": p["port"], "users": [user]}]}, "streamSettings": stream}]}
+    t0 = time.time()
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(conf, f)
+        path = f.name
+    os.chmod(path, 0o600)
+    proc = subprocess.Popen([XRAY_BIN, "run", "-c", path], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        for _ in range(50):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        t1 = time.time()
+        body = _socks5_http_get(port, diag_ip, 80, "/healthz", timeout=12)
+        ok = " 200 " in body.split("\r\n", 1)[0] and "ok " in body
+        return {"ok": ok, "rtt_ms": round((time.time() - t1) * 1000), "total_ms": round((time.time() - t0) * 1000),
+                "detail": body.strip().splitlines()[-1][:80] if body else "empty"}
+    except Exception as e:
+        return {"ok": False, "detail": str(e)[:120], "total_ms": round((time.time() - t0) * 1000)}
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        os.unlink(path)
+
+
+# =============================================================== health checks
+def _run(cmd, timeout=10) -> tuple[int, str]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except FileNotFoundError:
+        return 127, f"{cmd[0]} not found"
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+
+
+def _check(cid, ok, detail="", severity="critical", scope="server-local", value=None):
+    return {"id": cid, "ok": bool(ok), "detail": detail, "severity": severity, "scope": scope, "value": value}
+
+
+def _unit_active(name: str) -> tuple[bool, str]:
+    if not shutil.which("systemctl") or not Path("/run/systemd/system").exists():
+        return True, "systemd not running (test environment) - unit state not checked"
+    rc, out = _run(["systemctl", "is-active", name])
+    return rc == 0, out
+
+
+def update_activity(cfg: dict, con) -> dict:
+    """Per-user 'last seen' from traffic counters + AWG handshakes. No destinations involved."""
+    now = utcnow()
+    seen = {}
+    rc, out = _run([XRAY_BIN, "api", "statsquery", f"--server={cfg['xray_api']}", "-pattern", "user>>>"])
+    if rc == 0:
+        try:
+            totals: dict[str, int] = {}
+            for s in json.loads(out).get("stat", []):
+                parts = s["name"].split(">>>")
+                if len(parts) == 4 and parts[0] == "user" and parts[1] != "probe":
+                    totals[parts[1]] = totals.get(parts[1], 0) + int(s.get("value", 0))
+            for user, total in totals.items():
+                row = con.execute("SELECT last_counter, bytes_total, last_seen FROM activity WHERE user=? AND protocol='xray'",
+                                  (user,)).fetchone()
+                last_counter, bytes_total, last_seen = row if row else (0, 0, None)
+                delta = total - last_counter if total >= last_counter else total  # xray restarted
+                if delta > 0:
+                    last_seen = now
+                con.execute("INSERT OR REPLACE INTO activity VALUES(?,?,?,?,?)",
+                            (user, "xray", last_seen, bytes_total + max(delta, 0), total))
+        except (ValueError, KeyError):
+            pass
+    rc, out = _run([AWG_BIN, "show", cfg["awg_interface"], "dump"])
+    if rc == 0:
+        for line in out.splitlines()[1:]:
+            f = line.split("\t")
+            if len(f) < 7:
+                continue
+            user = cfg.get("awg_ips", {}).get(f[3].split("/")[0])
+            hs = int(f[4] or 0)
+            if user:
+                total = int(f[5] or 0) + int(f[6] or 0)
+                ls = dt.datetime.fromtimestamp(hs, dt.timezone.utc).replace(microsecond=0).isoformat() if hs else None
+                con.execute("INSERT OR REPLACE INTO activity VALUES(?,?,?,?,?)", (user, "awg", ls, total, total))
+    con.commit()
+    for user, proto, ls, b, _ in con.execute("SELECT * FROM activity"):
+        seen.setdefault(user, {})[proto] = {"last_seen": ls, "bytes": b}
+    return seen
+
+
+def run_checks(cfg: dict, include_peers: bool = True) -> dict:
+    checks = []
+    ok, out = _unit_active("xray")
+    checks.append(_check("xray_service", ok, out))
+    try:
+        socket.create_connection(("127.0.0.1", cfg["xray_port"]), timeout=3).close()
+        checks.append(_check("xray_port", True, f"tcp/{cfg['xray_port']} listening"))
+    except OSError as e:
+        checks.append(_check("xray_port", False, str(e)))
+    for tr in ("tcp", "xhttp"):
+        p = dict(cfg["self_probe"], host="127.0.0.1")
+        r = reality_probe(p, tr, cfg["diag_ip"])
+        checks.append(_check(f"reality_{tr}_selfprobe", r["ok"], r.get("detail", ""), value=r.get("rtt_ms")))
+    rc, out = _run([AWG_BIN, "show", cfg["awg_interface"]])
+    checks.append(_check("awg_interface", rc == 0, out.splitlines()[0] if out else ""))
+    if rc == 0:
+        _, lp = _run([AWG_BIN, "show", cfg["awg_interface"], "listen-port"])
+        port_ok = lp.strip() == str(cfg["awg_port"])
+        if not port_ok:  # some userspace builds report 0 via UAPI; verify the socket directly
+            _, ss = _run(["ss", "-Hlun", f"sport = :{cfg['awg_port']}"])
+            port_ok = f":{cfg['awg_port']}" in ss
+        checks.append(_check("awg_port", port_ok, f"udp/{cfg['awg_port']}"))
+        _, pl = _run([AWG_BIN, "show", cfg["awg_interface"], "peers"])
+        peers = len([l for l in pl.splitlines() if l.strip()])
+        want = len(cfg.get("awg_ips", {}))
+        checks.append(_check("awg_peers", peers == want, f"{peers} peers configured, expected {want}", "warning"))
+    ok, out = _unit_active("vpn-agent-diag")
+    checks.append(_check("diag_service", ok, out, "warning"))
+    for lst in cfg["listeners"]:
+        try:
+            with urllib.request.urlopen(f"http://{lst['host']}:{lst['port']}/healthz", timeout=4) as r:
+                checks.append(_check(f"diag_{lst['transport']}", r.status == 200, "ok", "warning"))
+        except Exception as e:
+            checks.append(_check(f"diag_{lst['transport']}", False, str(e)[:100], "warning"))
+    # resources
+    du = shutil.disk_usage("/")
+    pct = round(du.used / du.total * 100, 1)
+    checks.append(_check("disk", pct < 85, f"{pct}% used", "warning", value=pct))
+    try:
+        mem = dict(l.split(":", 1) for l in Path("/proc/meminfo").read_text().splitlines())
+        avail = int(mem["MemAvailable"].split()[0]) / int(mem["MemTotal"].split()[0]) * 100
+        checks.append(_check("memory", avail > 10, f"{avail:.0f}% available", "warning", value=round(avail)))
+        load1 = os.getloadavg()[0]
+        checks.append(_check("load", load1 < (os.cpu_count() or 1) * 2, f"load1={load1:.2f}", "warning", value=load1))
+    except Exception:
+        pass
+    if shutil.which("timedatectl") and Path("/run/systemd/system").exists():
+        rc, out = _run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"])
+        checks.append(_check("time_sync", out.strip() == "yes", out.strip(), "warning"))
+    rc, out = _run(["nft", "list", "table", "inet", "vpnfw"])
+    checks.append(_check("firewall", rc == 0, "nftables table vpnfw loaded" if rc == 0 else out[:100]))
+    if Path("/var/run/reboot-required").exists():
+        checks.append(_check("reboot_required", True, "reboot pending (automatic window)", "info"))
+    if include_peers:
+        for p in cfg.get("peer_probes", []):
+            r = reality_probe(p, "tcp", cfg["diag_ip"])
+            checks.append(_check(f"peer_{p['server']}_reality", r["ok"], r.get("detail", ""), "warning",
+                                 scope="eu-synthetic (server-to-server, NOT a target-network test)",
+                                 value=r.get("rtt_ms")))
+    crit_fail = [c for c in checks if not c["ok"] and c["severity"] == "critical"]
+    warn_fail = [c for c in checks if not c["ok"] and c["severity"] == "warning"]
+    overall = "FAIL" if crit_fail else ("WARN" if warn_fail else "OK")
+    return {"server": cfg["server"], "generated_at": utcnow(), "agent_version": VERSION, "overall": overall,
+            "checks": checks,
+            "note": "All checks here run from Europe. They prove the server works; they do NOT prove "
+                    "reachability from the target mobile network. Only client field reports do."}
+
+
+def check_and_alert(cfg: dict) -> dict:
+    con = db()
+    status = run_checks(cfg)
+    status["activity"] = update_activity(cfg, con)
+    prev = kv_get(con, "check_state", {})
+    new_state = {}
+    for c in status["checks"]:
+        if c["severity"] == "info":
+            continue
+        p = prev.get(c["id"], {"ok": True, "fails": 0, "alerted": False})
+        fails = 0 if c["ok"] else p["fails"] + 1
+        alerted = p["alerted"]
+        if fails == 2 and not alerted:  # two consecutive failures => alert (avoid flapping)
+            send_alert(cfg, f"PROBLEM {c['id']}: {c['detail']} [{c['scope']}]")
+            alerted = True
+        elif c["ok"] and alerted:
+            send_alert(cfg, f"RECOVERED {c['id']}")
+            alerted = False
+        new_state[c["id"]] = {"ok": c["ok"], "fails": fails, "alerted": alerted}
+    kv_set(con, "check_state", new_state)
+    con.execute("INSERT INTO checks(at, overall, data) VALUES(?,?,?)",
+                (status["generated_at"], status["overall"], json.dumps(status)))
+    con.execute("DELETE FROM checks WHERE at < ?", ((dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).isoformat(),))
+    con.commit()
+    tmp = STATE_DIR / "status.json.tmp"
+    tmp.write_text(json.dumps(status, indent=2))
+    os.replace(tmp, STATE_DIR / "status.json")
+    return status
+
+
+def daily_report(cfg: dict) -> str:
+    con = db()
+    since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24)).isoformat()
+    rows = con.execute("SELECT overall, COUNT(*) FROM checks WHERE at > ? GROUP BY overall", (since,)).fetchall()
+    counts = dict(rows)
+    total = sum(counts.values()) or 1
+    uptime = round(counts.get("OK", 0) * 100 / total + counts.get("WARN", 0) * 100 / total, 1)
+    active = [u for u, ls in con.execute("SELECT user, MAX(last_seen) FROM activity GROUP BY user") if ls and ls > since]
+    reps = con.execute("SELECT data FROM reports WHERE received_at > ?", (since,)).fetchall()
+    verdicts = [json.loads(r[0])["verdict"] for r in reps]
+    st = json.loads((STATE_DIR / "status.json").read_text()) if (STATE_DIR / "status.json").exists() else {}
+    text = (f"Daily report: health checks OK/WARN {uptime}% of {total} runs; now {st.get('overall', '?')}. "
+            f"Users active in 24h: {len(active)}/{len(cfg.get('users', []))}. "
+            f"Field tests in 24h: {len(verdicts)} {dict((v, verdicts.count(v)) for v in set(verdicts)) if verdicts else ''}")
+    send_alert(cfg, text)
+    return text
+
+
+def export(cfg: dict, n_reports: int = 200) -> dict:
+    con = db()
+    status = json.loads((STATE_DIR / "status.json").read_text()) if (STATE_DIR / "status.json").exists() else None
+    reports = [json.loads(r[0]) for r in
+               con.execute("SELECT data FROM reports ORDER BY id DESC LIMIT ?", (n_reports,)).fetchall()]
+    hist = [{"at": a, "overall": o} for a, o in
+            con.execute("SELECT at, overall FROM checks ORDER BY id DESC LIMIT 2016").fetchall()]
+    act = {}
+    for user, proto, ls, b, _ in con.execute("SELECT * FROM activity"):
+        act.setdefault(user, {})[proto] = {"last_seen": ls, "bytes": b}
+    return {"server": cfg["server"], "exported_at": utcnow(), "status": status, "reports": reports,
+            "history": hist, "activity": act}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="vpn-agent")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("serve")
+    c = sub.add_parser("check")
+    c.add_argument("--no-alerts", action="store_true")
+    sub.add_parser("report")
+    e = sub.add_parser("export")
+    e.add_argument("-n", type=int, default=200)
+    pr = sub.add_parser("probe")
+    pr.add_argument("--transport", default="tcp", choices=["tcp", "xhttp"])
+    sub.add_parser("version")
+    a = ap.parse_args(argv)
+    if a.cmd == "version":
+        print(VERSION)
+        return 0
+    cfg = load_config()
+    if a.cmd == "serve":
+        serve(cfg)
+    elif a.cmd == "check":
+        if a.no_alerts:
+            cfg["alerts"] = {"backend": "none"}
+        st = check_and_alert(cfg)
+        print(json.dumps({"overall": st["overall"],
+                          "failed": [c["id"] for c in st["checks"] if not c["ok"]]}))
+        return 0 if st["overall"] != "FAIL" else 2
+    elif a.cmd == "report":
+        print(daily_report(cfg))
+    elif a.cmd == "export":
+        print(json.dumps(export(cfg, a.n)))
+    elif a.cmd == "probe":
+        print(json.dumps(reality_probe(dict(cfg["self_probe"], host="127.0.0.1"), a.transport, cfg["diag_ip"])))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

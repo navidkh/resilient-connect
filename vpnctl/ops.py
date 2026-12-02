@@ -1,0 +1,179 @@
+"""Server and user lifecycle operations on the admin state (no network access here)."""
+from __future__ import annotations
+
+import ipaddress
+import secrets
+
+from . import keys
+from .state import State, StateError, check_name, now
+
+
+# ---------------------------------------------------------------- servers
+def add_server(st: State, name: str, host: str, *, provider: str = "", location: str = "",
+               monthly_cost_eur: float = 0.0, ssh_port: int = 22, ssh_user: str = "root",
+               sni: str | None = None, awg_port: int | None = None) -> dict:
+    check_name(name)
+    if name in st.servers:
+        raise StateError(f"Server '{name}' already exists")
+    ipaddress.ip_address(host)  # require a literal IP: no DNS dependency for clients
+    idx = 1 + max([s["index"] for s in st.servers.values()], default=0)
+    if idx > 200:
+        raise StateError("Too many servers")
+    d = st.config["defaults"]
+    sni = sni or d["reality_sni"]
+    port = awg_port or d.get("awg_port") or secrets.SystemRandom().randint(20000, 59999)
+    reboot_slots = ["03:10", "04:40", "02:20", "05:20"]
+    srv = {
+        "name": name,
+        "host": host,
+        "ssh_port": ssh_port,
+        "ssh_user": ssh_user,
+        "provider": provider,
+        "location": location,
+        "monthly_cost_eur": float(monthly_cost_eur),
+        "index": idx,
+        "created": now(),
+        "bootstrapped": False,
+        "reboot_time_utc": reboot_slots[(idx - 1) % len(reboot_slots)],
+        "xray": {
+            "version": d["xray_version"],
+            "port": 443,
+            "reality": {
+                **keys.reality_keypair(),
+                "short_ids": [keys.short_id(4), keys.short_id(8)],
+                "sni": sni,
+                "target": f"{sni}:443",
+            },
+            "xhttp_path": keys.xhttp_path(),
+        },
+        "awg": {
+            "port": int(port),
+            "mtu": int(d.get("awg_mtu", 1280)),
+            "subnet": f"10.66.{idx}.0/24",
+            **keys.wg_keypair(),
+            "params": keys.awg_obfuscation_params(),
+        },
+        # internal synthetic user for health probes; never handed to a person
+        "probe": {"uuid": keys.new_uuid()},
+    }
+    st.servers[name] = srv
+    # give every existing active user an AmneziaWG identity on the new server
+    for u in st.active_users():
+        _ensure_awg_identity(st, u, srv)
+    st.save()
+    return srv
+
+
+def remove_server(st: State, name: str) -> None:
+    st.server(name)
+    del st.servers[name]
+    for u in st.users.values():
+        u.get("awg", {}).pop(name, None)
+    st.save()
+
+
+def set_server_host(st: State, name: str, host: str) -> dict:
+    """Point a logical server at a new IP (replacement VPS). Keys are kept unless rotated."""
+    ipaddress.ip_address(host)
+    srv = st.server(name)
+    srv["host"] = host
+    srv["ssh_user"] = "root"
+    srv["bootstrapped"] = False
+    st.save()
+    return srv
+
+
+def rotate_server_keys(st: State, name: str) -> dict:
+    """New REALITY keys, short IDs, xhttp path and AWG server key + obfuscation params.
+    All user profiles for this server must be re-sent afterwards."""
+    srv = st.server(name)
+    srv["xray"]["reality"].update(keys.reality_keypair())
+    srv["xray"]["reality"]["short_ids"] = [keys.short_id(4), keys.short_id(8)]
+    srv["xray"]["xhttp_path"] = keys.xhttp_path()
+    srv["awg"].update(keys.wg_keypair())
+    srv["awg"]["params"] = keys.awg_obfuscation_params()
+    srv["probe"]["uuid"] = keys.new_uuid()
+    srv["rotated"] = now()
+    st.save()
+    return srv
+
+
+# ---------------------------------------------------------------- users
+def _used_host_ids(st: State, server: str) -> set[int]:
+    used = set()
+    for u in st.users.values():
+        a = u.get("awg", {}).get(server)
+        if a:
+            used.add(int(a["ip"].split(".")[-1]))
+    return used
+
+
+def _ensure_awg_identity(st: State, user: dict, srv: dict) -> None:
+    user.setdefault("awg", {})
+    if srv["name"] in user["awg"]:
+        return
+    used = _used_host_ids(st, srv["name"])
+    free = [i for i in range(2, 255) if i not in used]
+    if not free:
+        raise StateError(f"No free AmneziaWG addresses on {srv['name']}")
+    net = ipaddress.ip_network(srv["awg"]["subnet"])
+    user["awg"][srv["name"]] = {
+        **keys.wg_keypair(),
+        "psk": keys.wg_psk(),
+        "ip": str(net.network_address + free[0]),
+    }
+
+
+def add_user(st: State, name: str, note: str = "") -> dict:
+    check_name(name)
+    if name in st.users:
+        raise StateError(f"User '{name}' already exists (revoked users keep their name; pick another)")
+    if len(st.active_users()) >= 25:
+        raise StateError("User limit reached (design target is 10-15 users)")
+    u = {
+        "name": name,
+        "status": "active",
+        "created": now(),
+        "note": note[:80],   # free text for the admin; do not store personal data
+        "uuid": keys.new_uuid(),
+        "diag_token": keys.token(),
+        "awg": {},
+    }
+    st.users[name] = u
+    for srv in st.servers.values():
+        _ensure_awg_identity(st, u, srv)
+    st.save()
+    return u
+
+
+def revoke_user(st: State, name: str) -> dict:
+    u = st.user(name)
+    if u["status"] != "active":
+        raise StateError(f"User '{name}' is already {u['status']}")
+    u["status"] = "revoked"
+    u["revoked"] = now()
+    st.save()
+    return u
+
+
+def rotate_user(st: State, name: str) -> dict:
+    """Issue completely new credentials (e.g. phone lost or profile leaked)."""
+    u = st.user(name)
+    if u["status"] != "active":
+        raise StateError("Only active users can be rotated")
+    u["uuid"] = keys.new_uuid()
+    u["diag_token"] = keys.token()
+    old_ips = {s: a["ip"] for s, a in u.get("awg", {}).items()}
+    u["awg"] = {}
+    for srv in st.servers.values():
+        _ensure_awg_identity(st, u, srv)
+        # keep the same tunnel IP so nothing else changes
+        if srv["name"] in old_ips:
+            u["awg"][srv["name"]]["ip"] = old_ips[srv["name"]]
+    u["rotated"] = now()
+    st.save()
+    return u
+
+
+def monthly_cost(st: State) -> float:
+    return round(sum(float(s.get("monthly_cost_eur", 0)) for s in st.servers.values()), 2)

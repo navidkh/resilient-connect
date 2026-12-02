@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# resilient-connect server installer. Idempotent; safe to re-run.
+#
+# Usage (as root, from the deploy bundle directory /opt/vpn-deploy):
+#   install.sh all        bootstrap + xray + awg + firewall + agent + apply
+#   install.sh bootstrap  OS hardening (admin user, sshd, sysctl, updates, journald)
+#   install.sh xray       install pinned Xray-core release
+#   install.sh awg        install AmneziaWG (kernel module via DKMS, userspace fallback)
+#   install.sh firewall   render + load nftables rules
+#   install.sh agent      install health/diagnostic agent and timers
+#   install.sh apply      install generated configs and reload services (no downtime for AWG peers)
+#   install.sh snapshot   write an age-encrypted snapshot of server config + agent DB
+#   install.sh selftest   run health checks once and print the result
+set -Eeuo pipefail
+umask 077
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GEN="$HERE/generated"
+# shellcheck source=/dev/null
+[[ -f "$GEN/server.env" ]] && source "$GEN/server.env"
+: "${XRAY_VERSION:=v26.11.9}" "${SSH_PORT:=22}" "${ADMIN_USER:=ops}" "${REBOOT_TIME_UTC:=03:10}"
+: "${REPORT_HOUR_UTC:=06}"
+export DEBIAN_FRONTEND=noninteractive
+
+log()  { printf '\033[1;34m[%s]\033[0m %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+die()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+trap 'die "failed at line $LINENO: $BASH_COMMAND"' ERR
+
+require_root() { [[ $EUID -eq 0 ]] || die "run as root"; }
+
+preflight() {
+  require_root
+  . /etc/os-release
+  [[ "$ID" == "ubuntu" && "$VERSION_ID" == "24.04" ]] || die "Ubuntu 24.04 required (found $PRETTY_NAME)"
+  [[ -f "$GEN/server.env" ]] || die "missing $GEN/server.env (deploy with vpnctl)"
+}
+
+wan_if() { ip -4 route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
+
+# ------------------------------------------------------------------ bootstrap
+do_bootstrap() {
+  log "Updating packages"
+  apt-get update -q
+  apt-get -y -q -o Dpkg::Options::=--force-confold upgrade
+  apt-get -y -q install nftables curl unzip jq python3 age ca-certificates bind9-dnsutils \
+    unattended-upgrades chrony qrencode iproute2 software-properties-common sqlite3 git
+
+  log "Admin user '$ADMIN_USER' (key-only, passwordless sudo)"
+  if ! id "$ADMIN_USER" &>/dev/null; then
+    useradd -m -s /bin/bash -G sudo "$ADMIN_USER"
+    passwd -l "$ADMIN_USER" >/dev/null
+  fi
+  install -d -m 700 -o "$ADMIN_USER" -g "$ADMIN_USER" "/home/$ADMIN_USER/.ssh"
+  [[ -s "$GEN/authorized_keys" ]] || die "generated/authorized_keys is empty - refusing to lock you out"
+  install -m 600 -o "$ADMIN_USER" -g "$ADMIN_USER" "$GEN/authorized_keys" "/home/$ADMIN_USER/.ssh/authorized_keys"
+  echo "$ADMIN_USER ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/90-vpn-admin
+  chmod 440 /etc/sudoers.d/90-vpn-admin
+  visudo -cq
+
+  log "SSH hardening"
+  cat > /etc/ssh/sshd_config.d/10-hardening.conf <<EOF
+Port $SSH_PORT
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+MaxAuthTries 3
+LoginGraceTime 20
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding local
+AllowUsers $ADMIN_USER
+ClientAliveInterval 300
+EOF
+  sshd -t
+  systemctl reload ssh || systemctl reload sshd || true
+
+  log "Kernel network tuning"
+  cat > /etc/sysctl.d/90-vpn.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.ip_forward = 1
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv4.tcp_syncookies = 1
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+EOF
+  sysctl --system >/dev/null
+
+  log "Automatic security updates (reboot window ${REBOOT_TIME_UTC} UTC)"
+  cat > /etc/apt/apt.conf.d/52vpn-unattended <<EOF
+Unattended-Upgrade::Allowed-Origins { "\${distro_id}:\${distro_codename}-security"; "\${distro_id}ESMApps:\${distro_codename}-apps-security"; "LP-PPA-amnezia:\${distro_codename}"; };
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "${REBOOT_TIME_UTC}";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+EOF
+  cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+  timedatectl set-timezone UTC
+
+  log "Journald: short retention (privacy), bounded size"
+  mkdir -p /etc/systemd/journald.conf.d
+  cat > /etc/systemd/journald.conf.d/90-vpn.conf <<'EOF'
+[Journal]
+MaxRetentionSec=7day
+SystemMaxUse=200M
+EOF
+  systemctl restart systemd-journald
+  systemctl enable --now chrony >/dev/null 2>&1 || true
+}
+
+# ------------------------------------------------------------------ xray
+do_xray() {
+  log "Installing Xray-core $XRAY_VERSION"
+  local arch zip url tmp
+  case "$(uname -m)" in
+    x86_64) arch=64 ;; aarch64) arch=arm64-v8a ;; *) die "unsupported arch $(uname -m)" ;;
+  esac
+  if [[ -x /usr/local/bin/xray ]] && /usr/local/bin/xray version | head -1 | grep -q "Xray ${XRAY_VERSION#v} "; then
+    log "Xray $XRAY_VERSION already installed"
+  else
+    tmp="$(mktemp -d)"
+    zip="Xray-linux-${arch}.zip"
+    url="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/${zip}"
+    curl -fsSL --retry 3 -o "$tmp/$zip" "$url"
+    curl -fsSL --retry 3 -o "$tmp/$zip.dgst" "$url.dgst"
+    local want got
+    want="$(awk -F'= ' '/SHA2-256/{print $2; exit}' "$tmp/$zip.dgst")"
+    got="$(sha256sum "$tmp/$zip" | awk '{print $1}')"
+    [[ -n "$want" && "$want" == "$got" ]] || die "Xray checksum mismatch (want=$want got=$got)"
+    if [[ -n "${XRAY_SHA256:-}" ]]; then
+      [[ "$XRAY_SHA256" == "$got" ]] || die "Xray checksum differs from pinned XRAY_SHA256"
+    fi
+    unzip -o -q "$tmp/$zip" xray -d "$tmp"
+    install -m 755 "$tmp/xray" /usr/local/bin/xray
+    rm -rf "$tmp"
+  fi
+  id xray &>/dev/null || useradd --system --no-create-home --shell /usr/sbin/nologin xray
+  install -d -m 750 -o root -g xray /etc/xray
+  install -m 644 "$HERE/systemd/xray.service" /etc/systemd/system/xray.service
+  systemctl daemon-reload
+}
+
+# ------------------------------------------------------------------ amneziawg
+awg_userspace_fallback() {
+  log "Building amneziawg-go (userspace fallback)"
+  local gov="1.24.11" tmp
+  tmp="$(mktemp -d)"
+  if ! command -v go >/dev/null || ! go version | grep -q "go1.2[4-9]"; then
+    curl -fsSL -o "$tmp/go.tgz" "https://go.dev/dl/go${gov}.linux-amd64.tar.gz"
+    local want
+    want="$(curl -fsSL 'https://go.dev/dl/?mode=json&include=all' | jq -r --arg f "go${gov}.linux-amd64.tar.gz" '.[].files[] | select(.filename==$f) | .sha256' | head -1)"
+    [[ "$(sha256sum "$tmp/go.tgz" | awk '{print $1}')" == "$want" ]] || die "Go checksum mismatch"
+    rm -rf /usr/local/go && tar -C /usr/local -xzf "$tmp/go.tgz"
+    export PATH="/usr/local/go/bin:$PATH"
+  fi
+  git clone -q --depth 1 -b v0.2.19 https://github.com/amnezia-vpn/amneziawg-go "$tmp/awg-go"
+  (cd "$tmp/awg-go" && go build -o /usr/local/bin/amneziawg-go .)
+  mkdir -p /etc/systemd/system/awg-quick@.service.d
+  printf '[Service]\nEnvironment=WG_QUICK_USERSPACE_IMPLEMENTATION=amneziawg-go\n' \
+    > /etc/systemd/system/awg-quick@.service.d/userspace.conf
+  rm -rf "$tmp"
+}
+
+do_awg() {
+  log "Installing AmneziaWG"
+  if ! command -v awg >/dev/null; then
+    add-apt-repository -y ppa:amnezia/ppa
+    apt-get update -q
+    apt-get -y -q install "linux-headers-$(uname -r)" || true
+    apt-get -y -q install amneziawg-tools
+    apt-get -y -q install amneziawg || log "amneziawg DKMS package failed to install"
+  fi
+  if ! modprobe amneziawg 2>/dev/null; then
+    log "Kernel module unavailable - using userspace implementation"
+    apt-get -y -q install git
+    command -v amneziawg-go >/dev/null || awg_userspace_fallback
+  fi
+  install -d -m 700 /etc/amnezia/amneziawg
+}
+
+# ------------------------------------------------------------------ firewall
+render_nft() {
+  local wan; wan="$(wan_if)"; [[ -n "$wan" ]] || die "cannot detect WAN interface"
+  sed -e "s|@SSH_PORT@|${SSH_PORT}|g" -e "s|@XRAY_PORT@|${XRAY_PORT}|g" -e "s|@AWG_PORT@|${AWG_PORT}|g" \
+      -e "s|@AWG_SUBNET@|${AWG_SUBNET}|g" -e "s|@AWG_SERVER_IP@|${AWG_SERVER_IP}|g" \
+      -e "s|@AWG_DIAG_PORT@|${AWG_DIAG_PORT}|g" -e "s|@DIAG_IP@|${DIAG_IP}|g" -e "s|@WAN_IF@|${wan}|g" \
+      "$HERE/lib/nftables.conf.tmpl"
+}
+
+do_firewall() {
+  log "Loading nftables firewall"
+  command -v ufw >/dev/null && ufw disable >/dev/null 2>&1 || true
+  render_nft > /etc/nftables.conf.new
+  nft -c -f /etc/nftables.conf.new
+  mv /etc/nftables.conf.new /etc/nftables.conf
+  chmod 600 /etc/nftables.conf
+  systemctl enable nftables >/dev/null 2>&1 || true
+  nft -f /etc/nftables.conf
+}
+
+# ------------------------------------------------------------------ agent
+do_agent() {
+  log "Installing vpn-agent"
+  install -d -m 755 /opt/vpn-agent
+  install -m 755 "$HERE/agent/vpn_agent.py" /opt/vpn-agent/vpn_agent.py
+  install -m 644 "$HERE/agent/diag_page.html" /opt/vpn-agent/diag_page.html
+  install -d -m 700 /etc/vpn-agent /var/lib/vpn-agent
+  local u
+  for u in vpn-agent-diag.service vpn-agent-check.service vpn-agent-check.timer \
+           vpn-agent-report.service vpn-backup.service vpn-backup.timer; do
+    install -m 644 "$HERE/systemd/$u" "/etc/systemd/system/$u"
+  done
+  sed "s/@REPORT_HOUR@/${REPORT_HOUR_UTC}/" "$HERE/systemd/vpn-agent-report.timer" \
+    > /etc/systemd/system/vpn-agent-report.timer
+  systemctl daemon-reload
+}
+
+# ------------------------------------------------------------------ apply configs
+do_apply() {
+  log "Applying generated configuration"
+  install -m 640 -o root -g xray "$GEN/xray.json" /etc/xray/config.json.new
+  /usr/local/bin/xray run -test -c /etc/xray/config.json.new >/dev/null || die "xray config test failed"
+  mv /etc/xray/config.json.new /etc/xray/config.json
+  install -m 600 "$GEN/awg0.conf" /etc/amnezia/amneziawg/awg0.conf
+  install -m 600 "$GEN/agent.json" /etc/vpn-agent/agent.json
+  [[ -f "$GEN/backup_recipient" ]] && install -m 600 "$GEN/backup_recipient" /etc/vpn-agent/backup_recipient
+
+  systemctl enable xray >/dev/null 2>&1
+  systemctl restart xray
+  systemctl enable awg-quick@awg0 >/dev/null 2>&1
+  if ip link show awg0 &>/dev/null; then
+    # hot-reload peers without dropping existing sessions
+    awg syncconf awg0 <(awg-quick strip awg0)
+  else
+    systemctl start awg-quick@awg0
+  fi
+  systemctl enable --now vpn-agent-check.timer vpn-agent-report.timer vpn-backup.timer >/dev/null 2>&1
+  systemctl enable vpn-agent-diag >/dev/null 2>&1
+  systemctl restart vpn-agent-diag
+  sleep 2
+  systemctl is-active --quiet xray || die "xray is not running"
+  systemctl is-active --quiet awg-quick@awg0 || die "awg-quick@awg0 is not running"
+  log "Apply complete"
+}
+
+do_snapshot() {
+  local rcpt=/etc/vpn-agent/backup_recipient out=/var/backups/vpn
+  [[ -s "$rcpt" ]] || { log "no backup recipient configured; skipping"; return 0; }
+  install -d -m 700 "$out"
+  local f; f="$out/snapshot-$(date -u +%Y%m%dT%H%M%SZ).tar.gz.age"
+  sqlite3 /var/lib/vpn-agent/agent.db ".backup /var/lib/vpn-agent/agent.db.bak" 2>/dev/null || \
+    cp /var/lib/vpn-agent/agent.db /var/lib/vpn-agent/agent.db.bak 2>/dev/null || true
+  local items=(etc/xray etc/amnezia/amneziawg etc/vpn-agent etc/nftables.conf)
+  [[ -f /var/lib/vpn-agent/agent.db.bak ]] && items+=(var/lib/vpn-agent/agent.db.bak)
+  tar -C / -czf - "${items[@]}" | age -R "$rcpt" -o "$f"
+  rm -f /var/lib/vpn-agent/agent.db.bak
+  ls -1t "$out"/snapshot-*.age | tail -n +15 | xargs -r rm -f   # keep 14
+  log "snapshot written: $f"
+}
+
+do_selftest() { /usr/bin/python3 /opt/vpn-agent/vpn_agent.py check --no-alerts; }
+
+main() {
+  local cmd="${1:-}"
+  case "$cmd" in
+    all)       preflight; do_bootstrap; do_xray; do_awg; do_firewall; do_agent; do_apply; do_selftest || true ;;
+    bootstrap) preflight; do_bootstrap ;;
+    xray)      preflight; do_xray ;;
+    awg)       preflight; do_awg ;;
+    firewall)  preflight; do_firewall ;;
+    agent)     preflight; do_agent ;;
+    apply)     preflight; do_firewall; do_agent; do_apply ;;
+    snapshot)  require_root; do_snapshot ;;
+    selftest)  require_root; do_selftest ;;
+    render-nft) render_nft ;;
+    *) sed -n '2,16p' "$0"; exit 1 ;;
+  esac
+}
+main "$@"

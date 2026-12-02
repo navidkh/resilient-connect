@@ -1,0 +1,6 @@
+[Unit]
+Description=resilient-connect encrypted local snapshot
+
+[Service]
+Type=oneshot
+ExecStart=/opt/vpn-deploy/install.sh snapshot
