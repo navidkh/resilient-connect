@@ -124,6 +124,10 @@ class State:
     def out_dir(self, *parts: str) -> Path:
         p = self.root.joinpath("out", *parts)
         p.mkdir(parents=True, exist_ok=True, mode=0o700)
+        q = p
+        while q != self.root:
+            os.chmod(q, 0o700)
+            q = q.parent
         return p
 
     # ---------- helpers ----------
