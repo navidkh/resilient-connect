@@ -155,6 +155,34 @@ def asn_for_ip(ip: str) -> dict | None:
         return None
 
 
+def public_ips(ips: list[str]) -> list[str]:
+    """Drop placeholders Xray reports (e.g. 0.0.0.0 for fallback/socket paths), private and loopback."""
+    out = []
+    for ip in ips:
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if a.is_unspecified or a.is_private or a.is_loopback or a.is_link_local or a.is_reserved:
+            continue
+        if ip not in out:
+            out.append(ip)
+    return out
+
+
+def network_for_ips(ips: list[str], lookup=None) -> dict | None:
+    """Operator for the user's current connection(s). One ASN -> that ASN; several -> flagged."""
+    lookup = lookup or asn_for_ip
+    nets = [n for n in (lookup(ip) for ip in ips[:4]) if n]
+    if not nets:
+        return None
+    asns = {n["asn"] for n in nets}
+    if len(asns) == 1:
+        return nets[0]
+    return {"asn": None, "name": "multiple: " + ", ".join(f"AS{n['asn']} {n['name']}" for n in nets),
+            "cc": ",".join(sorted({n['cc'] for n in nets}))}
+
+
 def xray_online_ips(cfg: dict, user: str) -> list[str]:
     try:
         out = subprocess.run([XRAY_BIN, "api", "statsonlineiplist", f"--server={cfg['xray_api']}",
@@ -354,10 +382,11 @@ class DiagHandler(BaseHTTPRequestHandler):
                 rep["tunnel_identity_match"] = self.cfg.get("awg_ips", {}).get(src) == user
                 client_ip = awg_endpoint_for(self.cfg, src)
             else:
-                ips = xray_online_ips(self.cfg, user)
-                client_ip = ips[0] if len(ips) == 1 else None
+                ips = public_ips(xray_online_ips(self.cfg, user))
                 rep["concurrent_client_ips"] = len(ips)
-            rep["client_network"] = asn_for_ip(client_ip) if (client_ip and self.cfg.get("asn_lookup")) else None
+            if self.transport == "awg":
+                ips = public_ips([client_ip] if client_ip else [])
+            rep["client_network"] = network_for_ips(ips) if self.cfg.get("asn_lookup") else None
             con = db()
             con.execute("INSERT INTO reports(received_at, server, user, transport, data) VALUES(?,?,?,?,?)",
                         (rep["received_at"], rep["server"], user, self.transport, json.dumps(rep)))

@@ -263,3 +263,18 @@ def test_gitignore_blocks_state():
     gi = (ROOT / ".gitignore").read_text()
     for must in (".vpnctl/", "*.age", "generated/", "*.conf.local", "id.txt"):
         assert must in gi
+
+
+def test_public_ips_filters_placeholders():
+    assert vpn_agent.public_ips(["0.0.0.0", "176.10.147.178", "10.0.0.1", "127.0.0.1", "bad", "176.10.147.178"]) \
+        == ["176.10.147.178"]
+
+
+def test_network_for_ips():
+    tbl = {"1.1.1.1": {"asn": 197207, "name": "MCI", "cc": "IR"},
+           "1.1.1.2": {"asn": 197207, "name": "MCI", "cc": "IR"},
+           "2.2.2.2": {"asn": 44244, "name": "Irancell", "cc": "IR"}}
+    assert vpn_agent.network_for_ips([], tbl.get) is None
+    assert vpn_agent.network_for_ips(["1.1.1.1", "1.1.1.2"], tbl.get)["asn"] == 197207
+    multi = vpn_agent.network_for_ips(["1.1.1.1", "2.2.2.2"], tbl.get)
+    assert multi["asn"] is None and "AS44244" in multi["name"]
