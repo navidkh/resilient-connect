@@ -63,3 +63,17 @@ sudo awg show awg0 latest-handshakes               # AWG sessions (public keys +
 sudo xray api statsquery --server=127.0.0.1:10085 -pattern 'user>>>'   # per-user byte counters
 sudo nft list ruleset
 ```
+
+## Admin web UI (Tailscale-only)
+
+A mobile-friendly UI that lets you add, revoke and rotate users, share onboarding messages straight to WhatsApp or Telegram, show QR codes, run checks and read field tests.
+
+```bash
+sudo -i; cd ~/resilient-connect && . .venv/bin/activate
+tools/install-ui.sh        # installs Tailscale (free plan), asks you to approve the server once, prints the URL
+```
+
+- **Address:** `https://vpn-admin.<your-tailnet>.ts.net:8443`. It is reachable only from devices signed into your Tailscale account.
+- **How it's exposed:** the UI binds to `127.0.0.1:8787`, and `tailscale serve` publishes it inside the tailnet with HTTPS (not Funnel, so it is never public).
+- **Who can use it:** only the Tailscale login(s) in `ui.allowed_logins`, checked through the `Tailscale-User-Login` header. Actions are POST requests with CSRF protection.
+- **Firewall:** Tailscale runs with `--netfilter-mode=off`, so the project's nftables rules stay in charge.

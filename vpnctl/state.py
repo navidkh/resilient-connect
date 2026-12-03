@@ -70,12 +70,24 @@ DEFAULT_CONFIG = {
         "webhook_url": "",
         "daily_report_hour_utc": 6,
     },
+    "ui": {
+        # Tailscale login(s) allowed to use the admin web UI (`vpnctl ui`), e.g. "you@example.com"
+        "allowed_logins": [],
+    },
     "privacy": {
         # Look up the network operator (ASN) of a client's IP when it submits a diagnostic
         # report over AmneziaWG. Only ASN number/name are stored; the IP is discarded.
         "asn_lookup": True,
     },
 }
+
+
+def _merge_defaults(cfg: dict, defaults: dict) -> None:
+    for k, v in defaults.items():
+        if k not in cfg:
+            cfg[k] = json.loads(json.dumps(v))
+        elif isinstance(v, dict) and isinstance(cfg[k], dict):
+            _merge_defaults(cfg[k], v)
 
 
 @dataclass
@@ -93,6 +105,7 @@ class State:
             raise StateError(f"No state at {root}. Run: vpnctl init")
         st = cls(root=root)
         st.config = json.loads((root / "config.json").read_text())
+        _merge_defaults(st.config, DEFAULT_CONFIG)  # new settings appear in older state files
         st.servers = json.loads((root / "servers.json").read_text()) if (root / "servers.json").exists() else {}
         st.users = json.loads((root / "users.json").read_text()) if (root / "users.json").exists() else {}
         return st

@@ -35,6 +35,9 @@ table inet vpnfw {
     tcp dport $SSH_PORT accept
     tcp dport $XRAY_PORT accept
     udp dport $AWG_PORT accept
+    # optional Tailscale admin access (admin UI via `tailscale serve`); harmless if Tailscale is absent
+    udp dport 41641 accept
+    iifname "tailscale0" tcp dport 8443 accept
     # tunnel clients may reach ONLY the diagnostic page on the server
     iifname "awg0" ip daddr $AWG_SERVER_IP tcp dport $AWG_DIAG_PORT accept
     iifname "awg0" udp dport 53 drop

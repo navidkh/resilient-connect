@@ -215,6 +215,11 @@ def cmd_set_sni(args):
     print("Updated. Run `vpnctl push` and re-send user profiles (SNI is part of the client config).")
 
 
+def cmd_ui(args):
+    from . import webui
+    webui.serve(port=args.port)
+
+
 def cmd_cost(args):
     st = State.load()
     for s in sorted(st.servers.values(), key=lambda s: s["index"]):
@@ -309,6 +314,9 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument("domains", nargs="*")
     rs.set_defaults(fn=cmd_reality_scan)
     sub.add_parser("cost").set_defaults(fn=cmd_cost)
+    ui = sub.add_parser("ui", help="admin web UI on 127.0.0.1 (publish with tailscale serve)")
+    ui.add_argument("--port", type=int, default=8787)
+    ui.set_defaults(fn=cmd_ui)
     return ap
 
 

@@ -278,3 +278,67 @@ def test_network_for_ips():
     assert vpn_agent.network_for_ips(["1.1.1.1", "1.1.1.2"], tbl.get)["asn"] == 197207
     multi = vpn_agent.network_for_ips(["1.1.1.1", "2.2.2.2"], tbl.get)
     assert multi["asn"] is None and "AS44244" in multi["name"]
+
+
+# ------------------------------------------------------------------ admin web UI
+def test_webui_auth_csrf_and_user_flow(st, monkeypatch):
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from vpnctl import webui
+
+    st.config["ui"]["allowed_logins"] = ["navid@example.com"]
+    st.save()
+    webui.Handler.allowed = ["navid@example.com"]
+    webui.Cache.at = None
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), webui.Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    opener = urllib.request.build_opener(NoRedirect)
+
+    def req(path, data=None, login="navid@example.com"):
+        r = urllib.request.Request(base + path, data=data)
+        if login:
+            r.add_header("Tailscale-User-Login", login)
+        try:
+            with opener.open(r) as resp:
+                return resp.status, resp.read().decode(), dict(resp.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode(), dict(e.headers)
+
+    try:
+        assert req("/", login=None)[0] == 403
+        assert req("/", login="someone@else.com")[0] == 403
+        code, body, _ = req("/")
+        assert code == 200 and "Add user" in body and "s1" in body
+        # CSRF required
+        assert req("/users", data=b"name=mom")[0] == 403
+        tok = urllib.parse.quote(webui.CSRF)
+        code, _, hdr = req("/users", data=f"name=mom&csrf={tok}".encode())
+        assert code == 303 and hdr["Location"].startswith("/user/mom")
+        code, body, _ = req("/user/mom")
+        assert code == 200 and "vless://" in body and "Share" in body and "<svg" in body
+        code, body, hdr = req("/user/mom/awg/1")
+        assert code == 200 and "[Interface]" in body and "attachment" in hdr["Content-Disposition"]
+        assert req("/report")[0] == 200
+        # invalid name is rejected, not crashing
+        code, _, hdr = req("/users", data=f"name=Bad%20Name&csrf={tok}".encode())
+        assert code == 303 and "e=1" in hdr["Location"]
+        code, _, hdr = req("/user/mom/revoke", data=f"csrf={tok}".encode())
+        assert code == 303
+        assert State.load().users["mom"]["status"] == "revoked"
+        assert req("/user/mom")[0] == 400
+    finally:
+        httpd.shutdown()
+
+
+def test_old_state_gets_new_config_keys(st):
+    cfg = json.loads((st.root / "config.json").read_text())
+    del cfg["ui"]
+    (st.root / "config.json").write_text(json.dumps(cfg))
+    assert State.load().config["ui"]["allowed_logins"] == []
