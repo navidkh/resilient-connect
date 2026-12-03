@@ -18,6 +18,10 @@ table inet vpnfw {
                  192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4 }
   }
 
+  set ssh_meter4 {
+    type ipv4_addr; flags dynamic, timeout; timeout 5m
+  }
+
   chain input {
     type filter hook input priority filter; policy drop;
     ct state established,related accept
@@ -26,7 +30,8 @@ table inet vpnfw {
     meta l4proto icmp icmp type { echo-request } limit rate 5/second accept
     meta l4proto icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
     meta l4proto ipv6-icmp accept
-    tcp dport $SSH_PORT ct state new limit rate over 6/minute burst 10 packets drop
+    # per-source SSH rate limit (a global limit would let internet scanners lock the admin out)
+    tcp dport $SSH_PORT ct state new add @ssh_meter4 { ip saddr limit rate over 10/minute burst 20 packets } drop
     tcp dport $SSH_PORT accept
     tcp dport $XRAY_PORT accept
     udp dport $AWG_PORT accept
