@@ -342,3 +342,17 @@ def test_old_state_gets_new_config_keys(st):
     del cfg["ui"]
     (st.root / "config.json").write_text(json.dumps(cfg))
     assert State.load().config["ui"]["allowed_logins"] == []
+
+
+def test_vpn_users_cannot_reach_tailscale(st):
+    """Tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48, MagicDNS 100.100.100.100) must be unreachable
+    for VPN users via Xray routing and via the AmneziaWG forward/input firewall."""
+    cfg = render.xray_server_config(st, "s1")
+    blocked = next(r["ip"] for r in cfg["routing"]["rules"] if r.get("ip") == render.PRIVATE_NETS)
+    nets = [ipaddress.ip_network(n) for n in blocked]
+    for addr in ("100.100.100.100", "100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::1"):
+        a = ipaddress.ip_address(addr)
+        assert any(a.version == n.version and a in n for n in nets), addr
+    tmpl = (ROOT / "server/lib/nftables.conf.tmpl").read_text()
+    assert "100.64.0.0/10" in tmpl and 'iifname "awg0" ip daddr @private4 drop' in tmpl
+    assert 'iifname "awg0" oifname $WAN accept' in tmpl  # forward only to the internet uplink
