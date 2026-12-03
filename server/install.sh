@@ -230,7 +230,11 @@ do_agent() {
 do_apply() {
   log "Applying generated configuration"
   install -m 640 -o root -g xray "$GEN/xray.json" /etc/xray/config.json.new
-  /usr/local/bin/xray run -test -c /etc/xray/config.json.new >/dev/null || die "xray config test failed"
+  local xout
+  if ! xout="$(/usr/local/bin/xray run -test -c /etc/xray/config.json.new 2>&1)"; then
+    printf '%s\n' "$xout" | tail -20 >&2
+    die "xray config test failed (output above)"
+  fi
   mv /etc/xray/config.json.new /etc/xray/config.json
   install -m 600 "$GEN/awg0.conf" /etc/amnezia/amneziawg/awg0.conf
   install -m 600 "$GEN/agent.json" /etc/vpn-agent/agent.json

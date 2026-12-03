@@ -30,7 +30,8 @@ def xray_server_config(st: State, server: str, *, loglevel: str = "none",
     xhttp_clients.append({"id": srv["probe"]["uuid"], "email": PROBE_EMAIL})
     sniff = {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True}
 
-    direct = {"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}}
+    direct = {"tag": "direct", "protocol": "freedom", "settings": {},
+              "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4"}}}
     if extra_freedom_allow:  # test harness only: allow lab "internet" ranges
         direct["settings"]["finalRules"] = [{"action": "allow", "ip": extra_freedom_allow},
                                             {"action": "block", "ip": PRIVATE_NETS}]
