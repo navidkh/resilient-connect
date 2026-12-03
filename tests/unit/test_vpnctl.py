@@ -356,3 +356,4 @@ def test_vpn_users_cannot_reach_tailscale(st):
     tmpl = (ROOT / "server/lib/nftables.conf.tmpl").read_text()
     assert "100.64.0.0/10" in tmpl and 'iifname "awg0" ip daddr @private4 drop' in tmpl
     assert 'iifname "awg0" oifname $WAN accept' in tmpl  # forward only to the internet uplink
+    assert 'oifname "tailscale0" ct state new drop' in tmpl  # server never initiates into the tailnet

@@ -54,6 +54,9 @@ table inet vpnfw {
 
   chain output {
     type filter hook output priority filter; policy accept;
+    # the VPN server may answer the admin over Tailscale but never open connections
+    # into the admin's tailnet (protects the admin's other devices if this server is compromised)
+    oifname "tailscale0" ct state new drop
   }
 }
 
