@@ -40,10 +40,11 @@ Work through these in order, cheapest first. After each step, ask one user to ru
 
 1. **Check which configs still work.** The `transport` field in field reports shows which config Hiddify chose. If `S1-Main` stopped working but `S2-*` work, Hiddify is already handling it.
 2. **Change the camouflage SNI.** Run `vpnctl reality-scan s1`, then `vpnctl server set-sni s1 <domain>`, `vpnctl push`, and re-send message 2 (config) to every user.
-3. **Turn on AmneziaWG** for affected users: send them `awg-S1.conf` / `awg-S2.conf`. This tests whether TCP/TLS to the IP is filtered while UDP works.
-4. **Change the IP address.** Order a replacement server (approval needed, ideally IONOS ≈ €2 per month). Then run `vpnctl server replace s1 --host <new IP>`, `vpnctl deploy s1`, re-send profiles, and cancel the old VPS.
-5. **Rotate the server keys** if you suspect the configs leaked: `vpnctl server rotate-keys s1`, `vpnctl push`, and re-send profiles.
-6. **Change provider** if a whole ASN appears to be blocked.
+3. **Use the CDN route** if it isn't on yet ([CDN.md](CDN.md)). If the CDN config works while the direct ones don't, the server IP is blocked. Users keep working through `S*-CDN` while you replace the IP.
+4. **Turn on AmneziaWG** for affected users: send them `awg-S1.conf` / `awg-S2.conf`. This tests whether TCP/TLS to the IP is filtered while UDP works.
+5. **Change the IP address.** Order a replacement server (approval needed, ideally IONOS ≈ €2 per month). Then run `vpnctl server replace s1 --host <new IP>`, `vpnctl deploy s1`, re-send profiles, and cancel the old VPS.
+6. **Rotate the server keys** if you suspect the configs leaked: `vpnctl server rotate-keys s1`, `vpnctl push`, and re-send profiles.
+7. **Change provider** if a whole ASN appears to be blocked.
 
 During a national shutdown or whitelist-only period, no VPN can work, and the reports simply stop. This is not a fault in the system. Wait, and don't rotate everything.
 

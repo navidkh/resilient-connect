@@ -10,7 +10,8 @@ from pathlib import Path
 WORK = Path(os.environ["WORK"])
 STATE = Path(os.environ["VPNCTL_HOME"])
 DIAG = "http://203.0.113.10"
-VIA = {"mom-vision": 21080, "mom-xhttp": 21081, "dad-vision": 21082, "dad-xhttp": 21083}
+VIA = {"mom-vision": 21080, "mom-xhttp": 21081, "dad-vision": 21082, "dad-xhttp": 21083,
+       "mom-cdn": 21084, "dad-cdn": 21085}
 results = []
 
 
@@ -59,7 +60,7 @@ def phase1():
     wait_ready()
     u = users()
     tok_mom = u["mom"]["diag_token"]
-    for via, transport in (("mom-vision", "reality-tcp"), ("mom-xhttp", "reality-xhttp")):
+    for via, transport in (("mom-vision", "reality-tcp"), ("mom-xhttp", "reality-xhttp"), ("mom-cdn", "cdn-xhttp")):
         code, body = curl("http://45.91.0.2/", via=via)
         check(f"{via}: internet reachable through tunnel", code == 200 and "internet-ok" in body, f"{code} {body[:80]}")
         code, body = curl(f"{DIAG}/healthz", via=via)
@@ -119,6 +120,10 @@ def phase2():
     check("after revoke: dad (vision) is refused", code != 200, str(code))
     code, _ = curl("http://45.91.0.2/", via="dad-xhttp", timeout=6)
     check("after revoke: dad (xhttp) is refused", code != 200, str(code))
+    code, _ = curl("http://45.91.0.2/", via="dad-cdn", timeout=6)
+    check("after revoke: dad (CDN) is refused", code != 200, str(code))
+    code, _ = curl("http://45.91.0.2/", via="mom-cdn", timeout=8)
+    check("after revoke: mom (CDN) still works", code == 200, str(code))
     tok_dad = users()["dad"]["diag_token"]
     code, _ = curl(f"{DIAG}/t/{tok_dad}", via="mom-vision")
     check("after revoke: dad's diag token invalid", code == 404)
@@ -129,14 +134,18 @@ def agent():
     ex = json.loads((WORK / "export.json").read_text())
     st = ex["status"]
     by = {c["id"]: c for c in st["checks"]}
-    for cid in ("reality_tcp_selfprobe", "reality_xhttp_selfprobe", "xray_port", "awg_interface", "awg_port",
+    for cid in ("reality_tcp_selfprobe", "reality_xhttp_selfprobe", "cdn_origin_selfprobe",
+                "xray_port", "awg_interface", "awg_port",
                 "awg_peers", "firewall", "diag_reality-tcp", "diag_awg"):
         check(f"agent check {cid}", by.get(cid, {}).get("ok"), json.dumps(by.get(cid)))
     check("agent overall not FAIL", chk["overall"] != "FAIL", json.dumps(chk))
     reps = ex["reports"]
-    check("field reports stored (3 scripted + 1 from page logic)", len(reps) >= 3, str(len(reps)))
+    check("field reports stored (4 scripted + 1 from page logic)", len(reps) >= 4, str(len(reps)))
     check("reports attributed to correct user", all(r["user"] == "mom" for r in reps))
-    check("reports carry server-side transport", {r["transport"] for r in reps} == {"reality-tcp", "reality-xhttp", "awg"})
+    check("reports carry server-side transport",
+          {"reality-tcp", "reality-xhttp", "cdn-xhttp", "awg"} <= {r["transport"] for r in reps})
+    cdnrep = next(r for r in reps if r["transport"] == "cdn-xhttp")
+    check("CDN report does not claim an operator", cdnrep["client_network"] is None and "CDN" in cdnrep.get("note", ""))
     awg = next(r for r in reps if r["transport"] == "awg")
     check("awg report identity cross-check", awg.get("tunnel_identity_match") is True)
     check("unknown fields dropped (no browsing data)", "must-be-dropped" not in json.dumps(ex))

@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import secrets
 
 from . import keys
 from .state import State, StateError, check_name, now
+
+CLOUDFLARE_HTTPS_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
 
 
 # ---------------------------------------------------------------- servers
@@ -173,6 +176,29 @@ def rotate_user(st: State, name: str) -> dict:
     u["rotated"] = now()
     st.save()
     return u
+
+
+def set_cdn(st: State, name: str, hostname: str | None, port: int = 2053) -> dict:
+    """Enable (hostname) or disable (None) the CDN route for a server.
+
+    The hostname must be a Cloudflare-proxied (orange cloud) DNS record pointing at the server IP,
+    with SSL/TLS mode "Full". Clients connect to Cloudflare; Cloudflare connects to the server on `port`.
+    """
+    srv = st.server(name)
+    if hostname is None:
+        srv.pop("cdn", None)
+    else:
+        hostname = hostname.strip().lower().rstrip(".")
+        if not re.match(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$", hostname):
+            raise StateError(f"'{hostname}' is not a valid hostname")
+        if port not in CLOUDFLARE_HTTPS_PORTS:
+            raise StateError(f"Cloudflare only proxies HTTPS on ports {sorted(CLOUDFLARE_HTTPS_PORTS)}")
+        if port in (443, srv["xray"]["port"]):
+            raise StateError("port 443 is used by REALITY; use e.g. 2053")
+        old = srv.get("cdn") or {}
+        srv["cdn"] = {"host": hostname, "port": int(port), "path": old.get("path") or keys.xhttp_path()}
+    st.save()
+    return srv
 
 
 def monthly_cost(st: State) -> float:

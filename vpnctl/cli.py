@@ -92,6 +92,15 @@ def cmd_server(args):
         print(f"Removed {args.name} from state (the VPS itself is untouched - cancel it at the provider).")
     elif args.action == "set-sni":
         cmd_set_sni(args)
+    elif args.action == "set-cdn":
+        host = None if args.hostname in ("off", "none") else args.hostname
+        srv = ops.set_cdn(st, args.name, host, args.port)
+        if host:
+            print(f"CDN route for {args.name}: {host} -> {srv['host']}:{args.port}\n"
+                  f"In Cloudflare: DNS record A {host} -> {srv['host']} (Proxied, orange cloud); "
+                  f"SSL/TLS mode 'Full'.\nThen: vpnctl push, and re-send message 2 to users (adds S{srv['index']}-CDN).")
+        else:
+            print("CDN route disabled. Run: vpnctl push")
     elif args.action == "render":
         d = st.out_dir("servers", args.name)
         for fname, data in remote.generated_files(st, args.name).items():
@@ -261,6 +270,10 @@ def build_parser() -> argparse.ArgumentParser:
     sr = ssub.add_parser("replace")
     sr.add_argument("name")
     sr.add_argument("--host", required=True)
+    sc = ssub.add_parser("set-cdn", help="route through Cloudflare (keeps working if the IP is blocked)")
+    sc.add_argument("name")
+    sc.add_argument("hostname", help="Cloudflare-proxied hostname, or 'off'")
+    sc.add_argument("--port", type=int, default=2053)
     sn = ssub.add_parser("set-sni")
     sn.add_argument("name")
     sn.add_argument("domain")

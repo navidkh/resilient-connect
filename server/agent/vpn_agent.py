@@ -174,6 +174,7 @@ def network_for_ips(ips: list[str], lookup=None) -> dict | None:
     """Operator for the user's current connection(s). One ASN -> that ASN; several -> flagged."""
     lookup = lookup or asn_for_ip
     nets = [n for n in (lookup(ip) for ip in ips[:4]) if n]
+    nets = [n for n in nets if n["asn"] != 13335] or nets  # Cloudflare = CDN route, not the phone's operator
     if not nets:
         return None
     asns = {n["asn"] for n in nets}
@@ -386,6 +387,9 @@ class DiagHandler(BaseHTTPRequestHandler):
                 rep["concurrent_client_ips"] = len(ips)
             if self.transport == "awg":
                 ips = public_ips([client_ip] if client_ip else [])
+            if self.transport == "cdn-xhttp":
+                ips = []  # the server only sees Cloudflare; the phone's operator is not visible
+                rep["note"] = "via CDN: operator not visible to the server"
             rep["client_network"] = network_for_ips(ips) if self.cfg.get("asn_lookup") else None
             con = db()
             con.execute("INSERT INTO reports(received_at, server, user, transport, data) VALUES(?,?,?,?,?)",
@@ -466,7 +470,6 @@ def _free_port() -> int:
 
 def reality_probe(p: dict, transport: str = "tcp", diag_ip: str = "203.0.113.10") -> dict:
     """End-to-end check: real REALITY handshake + VLESS auth + routing to the diag endpoint."""
-    port = _free_port()
     stream = {"network": "raw" if transport == "tcp" else "xhttp", "security": "reality",
               "realitySettings": {"serverName": p["sni"], "fingerprint": "chrome",
                                   "publicKey": p["public_key"], "shortId": p["short_id"]}}
@@ -475,10 +478,42 @@ def reality_probe(p: dict, transport: str = "tcp", diag_ip: str = "203.0.113.10"
         user["flow"] = "xtls-rprx-vision"
     else:
         stream["xhttpSettings"] = {"path": p["xhttp_path"], "mode": "auto"}
+    return _vless_probe(p["host"], p["port"], user, stream, diag_ip)
+
+
+def cert_sha256(path: str) -> str | None:
+    """SHA-256 of a PEM certificate's DER bytes (format for Xray pinnedPeerCertSha256)."""
+    try:
+        import base64
+        import hashlib
+        pem = Path(path).read_text()
+        b64 = "".join(l for l in pem.splitlines() if l and not l.startswith("-----"))
+        return hashlib.sha256(base64.b64decode(b64)).hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
+def cdn_probe(c: dict, via_edge: bool, diag_ip: str = "203.0.113.10") -> dict:
+    """VLESS + XHTTP + TLS. via_edge=False: straight to the local origin with the pinned origin cert.
+    via_edge=True: through Cloudflare by hostname, verifying Cloudflare's public certificate."""
+    tls = {"serverName": c["host"], "fingerprint": "chrome", "alpn": ["h2", "http/1.1"]}
+    if not via_edge:
+        pin = c.get("pinned_sha256") or cert_sha256(c.get("cert_file", ""))
+        if not pin:
+            return {"ok": False, "detail": "origin certificate not readable"}
+        tls["pinnedPeerCertSha256"] = pin
+    stream = {"network": "xhttp", "security": "tls", "tlsSettings": tls,
+              "xhttpSettings": {"path": c["path"], "mode": "packet-up", "host": c["host"]}}
+    addr = c["host"] if via_edge else c.get("origin", "127.0.0.1")
+    return _vless_probe(addr, c["port"], {"id": c["uuid"], "encryption": "none"}, stream, diag_ip)
+
+
+def _vless_probe(address: str, port_: int, user: dict, stream: dict, diag_ip: str) -> dict:
+    port = _free_port()
     conf = {"log": {"loglevel": "none"},
             "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": {"udp": False}}],
             "outbounds": [{"protocol": "vless", "settings": {"vnext": [
-                {"address": p["host"], "port": p["port"], "users": [user]}]}, "streamSettings": stream}]}
+                {"address": address, "port": port_, "users": [user]}]}, "streamSettings": stream}]}
     t0 = time.time()
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(conf, f)
@@ -624,6 +659,14 @@ def run_checks(cfg: dict, include_peers: bool = True) -> dict:
     checks.append(_check("firewall", rc == 0, "nftables table vpnfw loaded" if rc == 0 else out[:100]))
     if Path("/var/run/reboot-required").exists():
         checks.append(_check("reboot_required", True, "reboot pending (automatic window)", "info"))
+    if cfg.get("cdn"):
+        r = cdn_probe(cfg["cdn"], via_edge=False, diag_ip=cfg["diag_ip"])
+        checks.append(_check("cdn_origin_selfprobe", r["ok"], r.get("detail", ""), value=r.get("rtt_ms")))
+        if include_peers:
+            r = cdn_probe(cfg["cdn"], via_edge=True, diag_ip=cfg["diag_ip"])
+            checks.append(_check("cdn_edge_probe", r["ok"], r.get("detail", ""), "warning",
+                                 scope="eu-synthetic via Cloudflare (NOT a target-network test)",
+                                 value=r.get("rtt_ms")))
     if include_peers:
         for p in cfg.get("peer_probes", []):
             r = reality_probe(p, "tcp", cfg["diag_ip"])

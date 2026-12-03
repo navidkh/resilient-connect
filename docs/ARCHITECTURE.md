@@ -34,6 +34,7 @@ repo/
 |---|---|---|---|
 | `S1-Main`, `S2-Main` | VLESS + REALITY + Vision (raw TCP) | 443/tcp | Best performance. The TLS handshake is indistinguishable from the camouflage site, and probes see the real camouflage site. |
 | `S1-Backup`, `S2-Backup` | VLESS + REALITY + XHTTP | 443/tcp (fallback from the same inbound) | A different traffic shape (HTTP/2 request streams). It helps where long-lived TLS flows to one IP get throttled. |
+| `S1-CDN` (optional, see [CDN.md](CDN.md)) | VLESS + XHTTP + TLS **through Cloudflare** | 2053/tcp, Cloudflare IPs only | Survives blocking of the server IP: the phone only talks to shared Cloudflare addresses. |
 | `awg-S1.conf`, `awg-S2.conf` | AmneziaWG 2.0 | random 20000–59999/udp | Fully independent of TCP/TLS. Junk packets, padded handshakes (S1–S4), randomised headers (H1–H4) and a CPS signature packet (I1) remove the WireGuard fingerprint. |
 
 A single paste gives Hiddify all four REALITY configs. Hiddify tests them and connects through the fastest one that works, so if one server or transport is blocked, it uses another without the user doing anything.

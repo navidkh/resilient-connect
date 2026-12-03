@@ -10,6 +10,9 @@ from .state import DIAG_IP, State
 XHTTP_SOCKET = "/run/xray/xhttp.sock"
 DIAG_PORTS = {"reality-tcp": 8088, "reality-xhttp": 8089}
 AWG_DIAG_PORT = 8090
+CDN_DIAG_PORT = 8091
+CDN_CERT = "/etc/xray/cdn.crt"
+CDN_KEY = "/etc/xray/cdn.key"
 PROBE_EMAIL = "probe"
 
 # Destinations users must never reach through the tunnel (server-local / private nets).
@@ -20,7 +23,8 @@ PRIVATE_NETS = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.
 
 # ======================================================================= server side
 def xray_server_config(st: State, server: str, *, loglevel: str = "none",
-                       extra_freedom_allow: list[str] | None = None) -> dict:
+                       extra_freedom_allow: list[str] | None = None,
+                       cdn_cert: str = CDN_CERT, cdn_key: str = CDN_KEY) -> dict:
     srv = st.server(server)
     rx = srv["xray"]["reality"]
     users = st.active_users()
@@ -73,6 +77,21 @@ def xray_server_config(st: State, server: str, *, loglevel: str = "none",
                                    "xhttpSettings": {"path": srv["xray"]["xhttp_path"], "mode": "auto"}},
                 "sniffing": sniff,
             },
+            *([{
+                "tag": "cdn-xhttp",
+                "listen": "0.0.0.0",
+                "port": srv["cdn"]["port"],
+                "protocol": "vless",
+                "settings": {"clients": xhttp_clients, "decryption": "none"},
+                "streamSettings": {
+                    "network": "xhttp",
+                    "security": "tls",
+                    "tlsSettings": {"alpn": ["h2", "http/1.1"],
+                                    "certificates": [{"certificateFile": cdn_cert, "keyFile": cdn_key}]},
+                    "xhttpSettings": {"path": srv["cdn"]["path"], "mode": "auto"},
+                },
+                "sniffing": sniff,
+            }] if srv.get("cdn") else []),
             {"tag": "api", "listen": "127.0.0.1", "port": 10085, "protocol": "dokodemo-door",
              "settings": {"address": "127.0.0.1"}},
         ],
@@ -82,7 +101,7 @@ def xray_server_config(st: State, server: str, *, loglevel: str = "none",
             *[
                 {"tag": f"diag-{tag}", "protocol": "freedom",
                  "settings": {"redirect": f"127.0.0.1:{port}", "finalRules": [{"action": "allow"}]}}
-                for tag, port in DIAG_PORTS.items()
+                for tag, port in {**DIAG_PORTS, "cdn-xhttp": CDN_DIAG_PORT}.items()
             ],
         ],
         "routing": {
@@ -91,6 +110,7 @@ def xray_server_config(st: State, server: str, *, loglevel: str = "none",
                 {"inboundTag": ["api"], "outboundTag": "api"},
                 {"inboundTag": ["reality-tcp"], "ip": [DIAG_IP], "outboundTag": "diag-reality-tcp"},
                 {"inboundTag": ["reality-xhttp"], "ip": [DIAG_IP], "outboundTag": "diag-reality-xhttp"},
+                {"inboundTag": ["cdn-xhttp"], "ip": [DIAG_IP], "outboundTag": "diag-cdn-xhttp"},
                 # the internal probe identity may only reach the diagnostic endpoint
                 {"user": [PROBE_EMAIL], "outboundTag": "block"},
                 # never let tunnel users reach the server's own management ports
@@ -142,6 +162,8 @@ def server_env(st: State, server: str) -> str:
         f"XRAY_VERSION={srv['xray']['version']}",
         f"REBOOT_TIME_UTC={srv['reboot_time_utc']}",
         f"SERVER_NAME={srv['name']}",
+        f"CDN_PORT={srv['cdn']['port'] if srv.get('cdn') else 0}",
+        f"CDN_HOST={srv['cdn']['host'] if srv.get('cdn') else ''}",
         f"REPORT_HOUR_UTC={int(st.config['alerts'].get('daily_report_hour_utc', 6)):02d}",
         "",
     ])
@@ -167,7 +189,10 @@ def agent_config(st: State, server: str) -> dict:
             {"host": "127.0.0.1", "port": DIAG_PORTS["reality-tcp"], "transport": "reality-tcp"},
             {"host": "127.0.0.1", "port": DIAG_PORTS["reality-xhttp"], "transport": "reality-xhttp"},
             {"host": str(net.network_address + 1), "port": AWG_DIAG_PORT, "transport": "awg"},
+            *([{"host": "127.0.0.1", "port": CDN_DIAG_PORT, "transport": "cdn-xhttp"}] if srv.get("cdn") else []),
         ],
+        "cdn": ({"host": srv["cdn"]["host"], "port": srv["cdn"]["port"], "path": srv["cdn"]["path"],
+                 "uuid": srv["probe"]["uuid"], "cert_file": CDN_CERT} if srv.get("cdn") else None),
         "tokens": {u["diag_token"]: u["name"] for u in users},
         "awg_ips": {u["awg"][server]["ip"]: u["name"] for u in users if server in u.get("awg", {})},
         "awg_interface": "awg0",
@@ -203,8 +228,19 @@ def vless_links(st: State, user_name: str) -> list[tuple[str, str]]:
     for srv in sorted(st.servers.values(), key=lambda s: s["index"]):
         out.append((f"S{srv['index']}-Main", _vless_link(u, srv, "tcp", f"S{srv['index']}-Main")))
     for srv in sorted(st.servers.values(), key=lambda s: s["index"]):
+        if srv.get("cdn"):
+            out.append((f"S{srv['index']}-CDN", _cdn_link(u, srv, f"S{srv['index']}-CDN")))
+    for srv in sorted(st.servers.values(), key=lambda s: s["index"]):
         out.append((f"S{srv['index']}-Backup", _vless_link(u, srv, "xhttp", f"S{srv['index']}-Backup")))
     return out
+
+
+def _cdn_link(user: dict, srv: dict, remark: str) -> str:
+    c = srv["cdn"]
+    q = {"encryption": "none", "security": "tls", "sni": c["host"], "fp": "chrome", "alpn": "h2,http/1.1",
+         "type": "xhttp", "host": c["host"], "path": c["path"], "mode": "packet-up"}
+    return (f"vless://{user['uuid']}@{c['host']}:{c['port']}?"
+            + urllib.parse.urlencode(q, quote_via=urllib.parse.quote) + "#" + urllib.parse.quote(remark))
 
 
 def awg_client_conf(st: State, user_name: str, server: str) -> str:

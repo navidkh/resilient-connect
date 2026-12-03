@@ -190,9 +190,25 @@ do_awg() {
 }
 
 # ------------------------------------------------------------------ firewall
+# Cloudflare IPv4 edge ranges (fallback if https://www.cloudflare.com/ips-v4 is unreachable)
+CF_V4_FALLBACK="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22"
+
+cdn_sources() {
+  # CDN_SOURCES env overrides (used by tests); otherwise fetch the official list
+  if [[ -n "${CDN_SOURCES:-}" ]]; then echo "$CDN_SOURCES"; return; fi
+  local live
+  live="$(curl -fsS --max-time 10 https://www.cloudflare.com/ips-v4 2>/dev/null | grep -E '^[0-9.]+/[0-9]+$' | tr '\n' ' ')" || true
+  echo "${live:-$CF_V4_FALLBACK}"
+}
+
 render_nft() {
   local wan; wan="$(wan_if)"; [[ -n "$wan" ]] || die "cannot detect WAN interface"
+  local elements=""
+  if [[ "${CDN_PORT:-0}" != "0" ]]; then
+    elements="elements = { $(cdn_sources | xargs | sed 's/ /, /g') }"
+  fi
   sed -e "s|@SSH_PORT@|${SSH_PORT}|g" -e "s|@XRAY_PORT@|${XRAY_PORT}|g" -e "s|@AWG_PORT@|${AWG_PORT}|g" \
+      -e "s|@CDN_PORT@|${CDN_PORT:-0}|g" -e "s|@CDN_SET_ELEMENTS@|${elements}|g" \
       -e "s|@AWG_SUBNET@|${AWG_SUBNET}|g" -e "s|@AWG_SERVER_IP@|${AWG_SERVER_IP}|g" \
       -e "s|@AWG_DIAG_PORT@|${AWG_DIAG_PORT}|g" -e "s|@DIAG_IP@|${DIAG_IP}|g" -e "s|@WAN_IF@|${wan}|g" \
       "$HERE/lib/nftables.conf.tmpl"
@@ -227,8 +243,21 @@ do_agent() {
 }
 
 # ------------------------------------------------------------------ apply configs
+do_cdn_cert() {
+  [[ "${CDN_PORT:-0}" != "0" ]] || return 0
+  if [[ ! -s /etc/xray/cdn.crt || ! -s /etc/xray/cdn.key ]]; then
+    log "Creating origin certificate for the CDN route (Cloudflare SSL mode: Full)"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+      -subj "/CN=${CDN_HOST}" -addext "subjectAltName=DNS:${CDN_HOST}" \
+      -keyout /etc/xray/cdn.key -out /etc/xray/cdn.crt 2>/dev/null
+  fi
+  chown root:xray /etc/xray/cdn.key /etc/xray/cdn.crt
+  chmod 640 /etc/xray/cdn.key /etc/xray/cdn.crt
+}
+
 do_apply() {
   log "Applying generated configuration"
+  do_cdn_cert
   install -m 640 -o root -g xray "$GEN/xray.json" /etc/xray/config.next.json
   local xout
   if ! xout="$(/usr/local/bin/xray run -test -c /etc/xray/config.next.json 2>&1)"; then

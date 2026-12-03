@@ -183,7 +183,7 @@ def test_awg_client_server_consistency(st):
 def test_server_env_has_all_template_vars(st):
     env = render.server_env(st, "s1")
     tmpl = (ROOT / "server/lib/nftables.conf.tmpl").read_text()
-    for var in set(re.findall(r"@([A-Z_]+)@", tmpl)) - {"WAN_IF"}:
+    for var in set(re.findall(r"@([A-Z_]+)@", tmpl)) - {"WAN_IF", "CDN_SET_ELEMENTS"}:
         assert f"{var}=" in env, var
 
 
@@ -357,3 +357,75 @@ def test_vpn_users_cannot_reach_tailscale(st):
     assert "100.64.0.0/10" in tmpl and 'iifname "awg0" ip daddr @private4 drop' in tmpl
     assert 'iifname "awg0" oifname $WAN accept' in tmpl  # forward only to the internet uplink
     assert 'oifname "tailscale0" ct state new drop' in tmpl  # server never initiates into the tailnet
+
+
+# ------------------------------------------------------------------ CDN route
+def test_cdn_validation(st):
+    with pytest.raises(StateError):
+        ops.set_cdn(st, "s1", "not a host")
+    with pytest.raises(StateError):
+        ops.set_cdn(st, "s1", "cdn.example.com", port=1234)   # Cloudflare would not proxy it
+    with pytest.raises(StateError):
+        ops.set_cdn(st, "s1", "cdn.example.com", port=443)    # REALITY owns 443
+    srv = ops.set_cdn(st, "s1", "Edge.Example.com.")
+    assert srv["cdn"]["host"] == "edge.example.com" and srv["cdn"]["port"] == 2053
+    path = srv["cdn"]["path"]
+    assert ops.set_cdn(st, "s1", "edge2.example.com")["cdn"]["path"] == path  # path stable across host changes
+    assert "cdn" not in ops.set_cdn(st, "s1", None)
+
+
+def test_cdn_links_and_config(st, tmp_path):
+    u = ops.add_user(st, "mom")
+    assert all("CDN" not in r for r, _ in render.vless_links(st, "mom"))
+    ops.set_cdn(st, "s1", "edge.example.com")
+    links = dict(render.vless_links(st, "mom"))
+    assert list(links) == ["S1-Main", "S2-Main", "S1-CDN", "S1-Backup", "S2-Backup"]
+    p = urllib.parse.urlparse(links["S1-CDN"])
+    q = dict(urllib.parse.parse_qsl(p.query))
+    assert p.hostname == "edge.example.com" and p.port == 2053 and p.username == u["uuid"]
+    assert q["security"] == "tls" and q["type"] == "xhttp" and q["host"] == "edge.example.com"
+    assert q["mode"] == "packet-up" and q["path"] == st.servers["s1"]["cdn"]["path"]
+    cfg = render.xray_server_config(st, "s1")
+    cdn = next(i for i in cfg["inbounds"] if i["tag"] == "cdn-xhttp")
+    assert cdn["port"] == 2053 and u["uuid"] in json.dumps(cdn)
+    assert {"inboundTag": ["cdn-xhttp"], "ip": [render.DIAG_IP], "outboundTag": "diag-cdn-xhttp"} \
+        in cfg["routing"]["rules"]
+    ag = render.agent_config(st, "s1")
+    assert ag["cdn"]["host"] == "edge.example.com" and any(l["transport"] == "cdn-xhttp" for l in ag["listeners"])
+    assert "CDN_PORT=2053" in render.server_env(st, "s1")
+    assert render.agent_config(st, "s2")["cdn"] is None
+    ops.revoke_user(st, "mom")
+    assert u["uuid"] not in json.dumps(render.xray_server_config(st, "s1"))
+    if Path(XRAY).exists():  # real Xray validates the rendered config incl. TLS certificate loading
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                        "-nodes", "-days", "2", "-subj", "/CN=edge.example.com",
+                        "-keyout", str(tmp_path / "k.pem"), "-out", str(tmp_path / "c.pem")],
+                       check=True, capture_output=True)
+        ops.add_user(st, "dad")
+        cfg = render.xray_server_config(st, "s1", cdn_cert=str(tmp_path / "c.pem"), cdn_key=str(tmp_path / "k.pem"))
+        f = tmp_path / "x.json"
+        f.write_text(json.dumps(cfg).replace(render.XHTTP_SOCKET, str(tmp_path / "x.sock")))
+        r = subprocess.run([XRAY, "run", "-test", "-c", str(f)], capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_cdn_firewall_only_cloudflare(st, tmp_path):
+    ops.set_cdn(st, "s1", "edge.example.com")
+    gen = tmp_path / "b" / "generated"
+    gen.mkdir(parents=True)
+    shutil.copytree(ROOT / "server", tmp_path / "b", dirs_exist_ok=True)
+    (gen / "server.env").write_text(render.server_env(st, "s1"))
+    env = {**os.environ, "CDN_SOURCES": "173.245.48.0/20 104.16.0.0/13"}
+    r = subprocess.run(["bash", str(tmp_path / "b" / "install.sh"), "render-nft"], capture_output=True, text=True,
+                       env=env)
+    if "cannot detect WAN" in r.stderr:
+        pytest.skip("no default route in this environment")
+    assert r.returncode == 0, r.stderr
+    assert "elements = { 173.245.48.0/20, 104.16.0.0/13 }" in r.stdout
+    assert "tcp dport $CDN_PORT ip saddr @cdn_sources accept" in r.stdout and "define CDN_PORT = 2053" in r.stdout
+
+
+def test_cloudflare_is_not_reported_as_operator():
+    tbl = {"1.1.1.1": {"asn": 197207, "name": "MCI", "cc": "IR"},
+           "104.16.0.1": {"asn": 13335, "name": "CLOUDFLARENET", "cc": "US"}}
+    assert vpn_agent.network_for_ips(["104.16.0.1", "1.1.1.1"], tbl.get)["asn"] == 197207

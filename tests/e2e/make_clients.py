@@ -7,7 +7,9 @@ import urllib.parse
 from pathlib import Path
 
 work, state = Path(sys.argv[1]), Path(sys.argv[2])
+import os
 PORTS = {"mom": (21080, 21081), "dad": (21082, 21083)}
+CDN_PORTS = {"mom": 21084, "dad": 21085}
 
 
 def parse(link):
@@ -42,4 +44,20 @@ for user, (sb_port, xh_port) in PORTS.items():
                                             "realitySettings": {"serverName": q["sni"], "fingerprint": q["fp"],
                                                                 "publicKey": q["pbk"], "shortId": q["sid"]}}}]}
     (work / f"xh-{user}.json").write_text(json.dumps(xh, indent=1))
+
+    # CDN link: in production the hostname resolves to Cloudflare; in the lab we dial the origin
+    # directly and pin its certificate (Cloudflare would present its own public certificate).
+    cdn = next(l for l in lines if l.endswith("#S1-CDN"))
+    p, q = parse(cdn)
+    cx = {"log": {"loglevel": "warning"},
+          "inbounds": [{"listen": "127.0.0.1", "port": CDN_PORTS[user], "protocol": "socks", "settings": {"udp": True}}],
+          "outbounds": [{"protocol": "vless",
+                         "settings": {"vnext": [{"address": "45.90.0.1", "port": p.port,
+                                                 "users": [{"id": p.username, "encryption": "none"}]}]},
+                         "streamSettings": {"network": "xhttp", "security": "tls",
+                                            "xhttpSettings": {"path": q["path"], "mode": q["mode"], "host": q["host"]},
+                                            "tlsSettings": {"serverName": q["sni"], "fingerprint": q["fp"],
+                                                            "alpn": q["alpn"].split(","),
+                                                            "pinnedPeerCertSha256": os.environ["CDN_PIN"]}}}]}
+    (work / f"cdn-{user}.json").write_text(json.dumps(cx, indent=1))
 print("client configs written")

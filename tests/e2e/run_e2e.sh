@@ -67,6 +67,13 @@ python3 - <<'EOF'
 from vpnctl.state import State
 st = State.load(); st.servers["s1"]["xray"]["reality"]["target"] = "45.91.0.2:443"; st.save()
 EOF
+"${VPNCTL[@]}" server set-cdn s1 cdn.e2e.test >/dev/null
+# origin certificate for the CDN route (install.sh creates it on real servers)
+mkdir -p /etc/xray
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=cdn.e2e.test" \
+  -addext "subjectAltName=DNS:cdn.e2e.test" -keyout /etc/xray/cdn.key -out /etc/xray/cdn.crt 2>/dev/null
+CDN_PIN="$(openssl x509 -in /etc/xray/cdn.crt -outform DER | sha256sum | awk '{print $1}')"
+export CDN_PIN
 "${VPNCTL[@]}" user add mom --no-push >/dev/null
 "${VPNCTL[@]}" user add dad --no-push >/dev/null
 "${VPNCTL[@]}" server render s1 >/dev/null
@@ -77,7 +84,8 @@ start_server() {
   log "server: firewall, AmneziaWG, Xray, agent"
   mkdir -p "$WORK/srvbundle/generated" /run/xray
   cp -r "$REPO/server/." "$WORK/srvbundle/"; cp "$GEN"/* "$WORK/srvbundle/generated/"
-  ip netns exec rc-srv bash "$WORK/srvbundle/install.sh" render-nft > "$WORK/nft.conf"
+  # in the lab the "phone" stands in for Cloudflare's edge, so it is the allowed CDN source
+  CDN_SOURCES="45.90.0.0/24" ip netns exec rc-srv bash "$WORK/srvbundle/install.sh" render-nft > "$WORK/nft.conf"
   ip netns exec rc-srv nft -f "$WORK/nft.conf"
   if ! ip -n rc-srv link show awg0 &>/dev/null; then
     ip netns exec rc-srv "$AWG_GO_BIN" awg0
@@ -107,6 +115,7 @@ start_clients() {
   for u in mom dad; do
     ip netns exec rc-cli "$SINGBOX_BIN" run -c "$WORK/sb-$u.json" >"$WORK/sb-$u.log" 2>&1 & PIDS+=($!)
     ip netns exec rc-cli "$XRAY_BIN" run -c "$WORK/xh-$u.json" >"$WORK/xh-$u.log" 2>&1 & PIDS+=($!)
+    ip netns exec rc-cli "$XRAY_BIN" run -c "$WORK/cdn-$u.json" >"$WORK/cdn-$u.log" 2>&1 & PIDS+=($!)
   done
   log "client: AmneziaWG (mom)"
   ip netns exec rc-cli "$AWG_GO_BIN" awgc0
