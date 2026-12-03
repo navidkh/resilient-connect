@@ -72,12 +72,12 @@ def remove_server(st: State, name: str) -> None:
     st.save()
 
 
-def set_server_host(st: State, name: str, host: str) -> dict:
+def set_server_host(st: State, name: str, host: str, ssh_user: str = "root") -> dict:
     """Point a logical server at a new IP (replacement VPS). Keys are kept unless rotated."""
     ipaddress.ip_address(host)
     srv = st.server(name)
     srv["host"] = host
-    srv["ssh_user"] = "root"
+    srv["ssh_user"] = ssh_user
     srv["bootstrapped"] = False
     st.save()
     return srv

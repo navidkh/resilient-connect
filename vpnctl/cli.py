@@ -71,7 +71,8 @@ def cmd_server(args):
     st = State.load()
     if args.action == "add":
         s = ops.add_server(st, args.name, args.host, provider=args.provider, location=args.location,
-                           monthly_cost_eur=args.cost, ssh_port=args.ssh_port, sni=args.sni)
+                           monthly_cost_eur=args.cost, ssh_port=args.ssh_port, sni=args.sni,
+                           ssh_user=args.ssh_user)
         print(f"Added server {s['name']} ({s['host']}), AWG udp/{s['awg']['port']}, REALITY sni={s['xray']['reality']['sni']}.\n"
               f"Deploy with: vpnctl deploy {s['name']}")
     elif args.action == "list":
@@ -245,6 +246,8 @@ def build_parser() -> argparse.ArgumentParser:
     sa.add_argument("--location", default="")
     sa.add_argument("--cost", type=float, default=0.0, help="monthly EUR incl. VAT")
     sa.add_argument("--ssh-port", type=int, default=22)
+    sa.add_argument("--ssh-user", default="root",
+                    help="initial login user from the provider (root, or e.g. 'ubuntu' with sudo)")
     sa.add_argument("--sni", default=None)
     ssub.add_parser("list")
     for a in ("rotate-keys", "remove", "render"):
