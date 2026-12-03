@@ -29,35 +29,130 @@ LOCK = threading.Lock()
 CSRF = secrets.token_urlsafe(24)
 
 CSS = """
-:root{color-scheme:light dark;--b:#1a73e8;--g:#0b8043;--r:#c5221f;--o:#e37400;--m:#8888}
-*{box-sizing:border-box}body{font-family:-apple-system,system-ui,sans-serif;margin:0;padding:12px;max-width:860px;margin:auto}
-h1{font-size:22px}h2{font-size:18px;margin-top:28px}a{color:var(--b)}
-.card{border:1px solid var(--m);border-radius:12px;padding:12px;margin:10px 0}
-.row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
-.b{color:#fff;padding:2px 8px;border-radius:9px;font-size:12px}
-button,.btn{font:inherit;border:0;border-radius:10px;padding:10px 14px;background:var(--b);color:#fff;text-decoration:none;display:inline-block}
-button.red{background:var(--r)}button.grey,.btn.grey{background:#666}button.green{background:var(--g)}
-input{font:inherit;padding:10px;border-radius:10px;border:1px solid var(--m);width:100%}
-textarea{width:100%;font:13px ui-monospace,monospace;border-radius:10px;padding:8px;min-height:90px}
-.muted{color:#888;font-size:13px}.msg{padding:10px;border-radius:10px;background:#0b804322;margin:10px 0}
-.err{background:#c5221f22}svg{max-width:260px;height:auto;background:#fff;padding:6px;border-radius:8px}
-nav a{margin-right:14px}form{display:inline}
+:root{
+  --ink:#1f2a44;--paper:#f3f5f8;--sheet:#ffffff;--line:#dfe4ec;--soft:#5d6a85;
+  --lapis:#2449b8;--turq:#1e8c82;--saffron:#c98a10;--pome:#b5303a;
+  --r-lg:18px;--r-sm:10px;
+}
+@media (prefers-color-scheme:dark){:root{
+  --ink:#e8ecf5;--paper:#131a2b;--sheet:#1b2338;--line:#2b3550;--soft:#9aa6c1;
+  --lapis:#7f9cff;--turq:#3cc4b6;--saffron:#f0b43c;--pome:#ff6b74}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--paper);color:var(--ink);
+  font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+  padding:env(safe-area-inset-top) 0 calc(96px + env(safe-area-inset-bottom))}
+main{max-width:640px;margin:0 auto;padding:0 18px}
+h1,h2,.title{font-family:ui-rounded,"SF Pro Rounded",-apple-system,system-ui,sans-serif}
+h1{font-size:30px;line-height:1.15;margin:22px 0 4px;font-weight:700;letter-spacing:-.01em}
+h2{font-size:19px;margin:30px 0 10px;font-weight:650}
+p{margin:0}
+a{color:var(--lapis)}
+.sub{color:var(--soft);font-size:15px}
+.top{display:flex;justify-content:space-between;align-items:center;padding-top:14px}
+.top a{text-decoration:none;font-weight:600}
+.toast{margin:14px 0 0;padding:12px 14px;border-radius:var(--r-sm);background:color-mix(in srgb,var(--turq) 16%,var(--sheet));}
+.toast.err{background:color-mix(in srgb,var(--pome) 16%,var(--sheet))}
+/* signal tape: the one expressive element */
+.server{margin:18px 0 0}
+.server .name{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+.server .name b{font-size:17px}
+.tape{display:flex;gap:2px;height:34px;align-items:flex-end;margin:8px 0 6px}
+.tape i{flex:1;border-radius:2px;background:var(--turq);height:100%;opacity:.85}
+.tape i.w{background:var(--saffron);height:70%}
+.tape i.f{background:var(--pome);height:35%}
+.tape i.n{background:var(--line);height:20%}
+.tape i:last-child{opacity:1;outline:2px solid color-mix(in srgb,var(--ink) 25%,transparent);outline-offset:1px}
+.legend{display:flex;justify-content:space-between;color:var(--soft);font-size:13px}
+.state{font-weight:650}
+.ok{color:var(--turq)}.warn{color:var(--saffron)}.bad{color:var(--pome)}
+/* lists */
+.list{background:var(--sheet);border-radius:var(--r-lg);border:1px solid var(--line);overflow:hidden}
+.item{display:flex;align-items:center;gap:14px;padding:14px 16px;text-decoration:none;color:inherit;border-top:1px solid var(--line)}
+.item:first-child{border-top:0}
+.dot{width:12px;height:12px;border-radius:50%;flex:none;background:var(--line)}
+.dot.on{background:var(--turq);box-shadow:0 0 0 4px color-mix(in srgb,var(--turq) 22%,transparent)}
+.dot.recent{background:var(--saffron)}
+.item .grow{flex:1;min-width:0}
+.item .t{font-weight:600}
+.item .chev{color:var(--soft);font-size:22px}
+.item.off{opacity:.55}
+.test{padding:14px 16px;border-top:1px solid var(--line);border-left:5px solid var(--turq)}
+.test:first-child{border-top:0}
+.test.FAIR{border-left-color:var(--saffron)}.test.POOR,.test.FAILED{border-left-color:var(--pome)}
+.test .nums{display:flex;gap:18px;flex-wrap:wrap;margin-top:4px;font-variant-numeric:tabular-nums}
+.test .nums b{font-size:18px}
+.empty{padding:18px 16px;color:var(--soft)}
+/* buttons */
+button,.btn{font:inherit;font-weight:600;border:0;border-radius:14px;padding:14px 18px;
+  background:var(--lapis);color:#fff;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;cursor:pointer}
+button:focus-visible,.btn:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid color-mix(in srgb,var(--lapis) 55%,transparent);outline-offset:2px}
+button.quiet,.btn.quiet{background:transparent;color:var(--lapis);border:1.5px solid var(--line)}
+button.danger{background:transparent;color:var(--pome);border:1.5px solid color-mix(in srgb,var(--pome) 40%,var(--line))}
+button[disabled]{opacity:.6}
+.dock{position:fixed;left:0;right:0;bottom:0;padding:12px 18px calc(12px + env(safe-area-inset-bottom));
+  background:color-mix(in srgb,var(--paper) 88%,transparent);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-top:1px solid var(--line)}
+.dock .in{max-width:640px;margin:0 auto;display:flex;gap:10px}
+.dock button,.dock .btn{flex:1}
+/* add sheet */
+dialog{border:0;border-radius:var(--r-lg) var(--r-lg) 0 0;padding:22px 18px calc(22px + env(safe-area-inset-bottom));
+  width:100%;max-width:640px;margin:auto auto 0;background:var(--sheet);color:var(--ink)}
+dialog::backdrop{background:rgba(10,15,30,.45)}
+dialog[open]{animation:up .22s ease-out}
+@keyframes up{from{transform:translateY(40px);opacity:0}}
+@media (prefers-reduced-motion:reduce){dialog[open]{animation:none}}
+label{display:block;font-weight:600;margin-bottom:6px}
+input{font:inherit;font-size:18px;padding:14px;border-radius:12px;border:1.5px solid var(--line);width:100%;background:var(--paper);color:var(--ink)}
+.row{display:flex;gap:10px;margin-top:14px}.row>*{flex:1}
+/* person page: real sequence of messages */
+.step{background:var(--sheet);border:1px solid var(--line);border-radius:var(--r-lg);padding:16px;margin:12px 0;display:grid;grid-template-columns:36px 1fr;gap:4px 12px}
+.step .n{grid-row:span 3;width:32px;height:32px;border-radius:50%;background:var(--lapis);color:#fff;display:grid;place-items:center;font-weight:700}
+.step.done .n{background:var(--turq)}
+.step .n::after{content:attr(data-n)}.step.done .n::after{content:"\\2713"}
+.step .preview{color:var(--soft);font-size:14px}
+.step .acts{display:flex;gap:8px;margin-top:8px}
+.step textarea{position:absolute;left:-9999px}
+details{background:var(--sheet);border:1px solid var(--line);border-radius:var(--r-lg);margin:12px 0;padding:0 16px}
+summary{padding:14px 0;font-weight:600;cursor:pointer}
+details[open]{padding-bottom:16px}
+.qr svg{width:100%;max-width:280px;height:auto;background:#fff;padding:10px;border-radius:12px}
+.seg{display:inline-flex;border:1.5px solid var(--line);border-radius:12px;overflow:hidden;margin-top:6px}
+.seg button{border-radius:0;background:transparent;color:var(--ink);padding:8px 14px;font-weight:600}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--paper)}
+.danger-zone{margin-top:34px;padding-top:16px;border-top:1px dashed var(--line)}
+.danger-zone .row{margin-top:10px}
 """
 
 
-def _badge(v: str) -> str:
-    col = {"OK": "#0b8043", "GOOD": "#0b8043", "WARN": "#e37400", "FAIR": "#e37400", "active": "#0b8043",
-           "FAIL": "#c5221f", "POOR": "#c5221f", "FAILED": "#c5221f", "revoked": "#666"}.get(v, "#666")
-    return f'<span class=b style="background:{col}">{E(v)}</span>'
+def _rel(ts: str | None) -> str:
+    if not ts:
+        return "never"
+    try:
+        d = dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(ts)
+    except ValueError:
+        return ts
+    s = int(d.total_seconds())
+    if s < 120:
+        return "just now"
+    if s < 3600:
+        return f"{s // 60} min ago"
+    if s < 86400:
+        return f"{s // 3600} h ago"
+    return f"{s // 86400} days ago"
 
 
-def _page(title: str, body: str, flash: str = "", error: bool = False) -> bytes:
-    f = f'<div class="msg{" err" if error else ""}">{E(flash)}</div>' if flash else ""
-    return (f"<!doctype html><html><head><meta charset=utf-8>"
-            f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-            f"<title>{E(title)}</title><style>{CSS}</style></head><body>"
-            f"<nav><a href='/'>Home</a><a href='/report'>Full report</a></nav>"
-            f"<h1>{E(title)}</h1>{f}{body}</body></html>").encode()
+def _page(title: str, body: str, flash: str = "", error: bool = False, dock: str = "", back: bool = False) -> bytes:
+    f = f'<div class="toast{" err" if error else ""}" role="status">{E(flash)}</div>' if flash else ""
+    nav = ("<div class=top><a href='/'>&larr; Home</a><a href='/report'>Full report</a></div>" if back
+           else "<div class=top><span class=sub>resilient-connect</span><a href='/report'>Full report</a></div>")
+    d = f"<div class=dock><div class=in>{dock}</div></div>" if dock else ""
+    return (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
+            f"<meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'>"
+            f"<meta name=theme-color content='#1f2a44'><title>{E(title)}</title><style>{CSS}</style></head><body>"
+            f"<main>{nav}{f}{body}</main>{d}"
+            "<script>document.addEventListener('submit',e=>{const b=e.target.querySelector('button[type=submit],button:not([type])');"
+            "if(b){b.disabled=true;b.dataset.l=b.textContent;b.textContent=b.dataset.busy||'Working…';}});</script>"
+            f"</body></html>").encode()
 
 
 def _csrf() -> str:
@@ -81,101 +176,165 @@ def _collect(st: State, refresh: bool) -> None:
         except Exception as e:
             exports[n], errors[n] = None, str(e).splitlines()[0][:200]
     Cache.exports, Cache.errors = exports, errors
-    Cache.at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    Cache.at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
 
 
-# ------------------------------------------------------------------ views
-def view_home(st: State) -> str:
-    if Cache.at is None:
-        _collect(st, refresh=False)
-    out = ["<h2>Servers</h2>"]
-    for name, srv in sorted(st.servers.items()):
-        status = (Cache.exports.get(name) or {}).get("status")
-        ov = status["overall"] if status else "UNREACHABLE"
-        failed = [c["id"] for c in (status or {}).get("checks", []) if not c["ok"]]
-        out.append(f"<div class=card><div class=row><b>{E(name)}</b>{_badge(ov)}</div>"
-                   f"<div class=muted>{E(srv['host'])} · {E(srv.get('provider', ''))} {E(srv.get('location', ''))} · "
-                   f"EUR {srv.get('monthly_cost_eur', 0):.2f}/mo</div>"
-                   + (f"<div class=muted>Failing: {E(', '.join(failed))}</div>" if failed else "")
-                   + (f"<div class=muted>{E(Cache.errors[name])}</div>" if name in Cache.errors else "")
-                   + "</div>")
-    out.append(f"<div class=row><span class=muted>Data from {E(Cache.at or '-')} · "
-               f"recurring EUR {ops.monthly_cost(st):.2f}/mo</span>"
-               f"<form method=post action='/refresh'>{_csrf()}<button class=grey>Run checks now</button></form></div>")
-
-    reps = sorted((r for ex in Cache.exports.values() if ex for r in ex.get("reports", [])),
-                  key=lambda r: r.get("received_at", ""), reverse=True)[:8]
-    out.append("<h2>Latest field tests (real phones)</h2>")
-    if not reps:
-        out.append("<p class=muted>None yet.</p>")
-    for r in reps:
-        net = r.get("client_network") or {}
-        out.append(f"<div class=card><div class=row><b>{E(r['user'])}</b>{_badge(r.get('verdict', '?'))}</div>"
-                   f"<div class=muted>{E(r['received_at'][:16].replace('T', ' '))} UTC · {E(r['server'])}/{E(r['transport'])}"
-                   f" · {E(net.get('name') or 'operator unknown')}"
-                   f"{' AS' + str(net['asn']) if net.get('asn') else ''} {E(net.get('cc', ''))}"
-                   f" · user said: {E(r.get('network_type_user', ''))}</div>"
-                   f"<div>{_fmt(r['latency_ms'].get('median'), 'ms')} · ↓ {_fmt(r.get('download_mbps'), 'Mbit/s')}"
-                   f" · ↑ {_fmt(r.get('upload_mbps'), 'Mbit/s')} · loss {_fmt(r['stability'].get('loss_pct'), '%')}</div></div>")
-
-    out.append("<h2>Users</h2>"
-               f"<form method=post action='/users' class=card>{_csrf()}"
-               "<div class=muted>Short label, no personal data (a-z, 0-9, -). Example: mom, u07</div>"
-               "<div class=row style='margin-top:8px'><input name=name required pattern='[a-z0-9][a-z0-9-]{0,30}' "
-               "placeholder='new user label' style='flex:1'><button class=green>Add user</button></div></form>")
-    for u in sorted(st.users.values(), key=lambda u: (u["status"] != "active", u["name"])):
-        seen = []
-        for n in sorted(st.servers):
-            act = ((Cache.exports.get(n) or {}).get("activity") or {}).get(u["name"], {})
-            for proto, v in sorted(act.items()):
-                if v.get("last_seen"):
-                    seen.append(f"{n}/{proto} {v['last_seen'][:16].replace('T', ' ')}")
-        link = f"<a class=btn href='/user/{E(u['name'])}'>Onboarding</a>" if u["status"] == "active" else ""
-        out.append(f"<div class=card><div class=row><b>{E(u['name'])}</b>{_badge(u['status'])}</div>"
-                   f"<div class=muted>last seen: {E('; '.join(seen) or 'never')}</div>"
-                   f"<div style='margin-top:8px'>{link}</div></div>")
-    return "".join(out)
+def _last_seen(st: State, user: str) -> str | None:
+    best = None
+    for n in st.servers:
+        act = ((Cache.exports.get(n) or {}).get("activity") or {}).get(user, {})
+        for v in act.values():
+            if v.get("last_seen") and (best is None or v["last_seen"] > best):
+                best = v["last_seen"]
+    return best
 
 
 def _fmt(v, unit):
-    return "—" if v is None else f"{v:.0f} {unit}" if unit in ("ms", "%") else f"{v:.1f} {unit}"
+    if v is None:
+        return "—"
+    return f"{v:.0f}<small> {unit}</small>" if unit in ("ms", "%") else f"{v:.1f}<small> {unit}</small>"
+
+
+# ------------------------------------------------------------------ views
+def view_home(st: State) -> tuple[str, str]:
+    if Cache.at is None:
+        _collect(st, refresh=False)
+    servers = sorted(st.servers.items())
+    states = [((Cache.exports.get(n) or {}).get("status") or {}).get("overall", "UNREACHABLE") for n, _ in servers]
+    if servers and all(s == "OK" for s in states):
+        head, cls = "The line is open", "ok"
+    elif any(s == "OK" for s in states):
+        head, cls = "Partly open", "warn"
+    elif servers:
+        head, cls = "The line is down", "bad"
+    else:
+        head, cls = "No servers yet", "warn"
+    active = st.active_users()
+    online = sum(1 for u in active if (ls := _last_seen(st, u["name"])) and
+                 (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(ls)).total_seconds() < 900)
+    out = [f"<h1 class='{cls}'>{head}</h1>",
+           f"<p class=sub>{online} of {len(active)} people connected in the last 15 minutes · "
+           f"checked {_rel(Cache.at)}</p>"]
+
+    for (name, srv), state in zip(servers, states):
+        hist = ((Cache.exports.get(name) or {}).get("history") or [])[:288][::-1]
+        cells = "".join("<i class='{}' title='{} {}'></i>".format(
+            {"OK": "", "WARN": "w", "FAIL": "f"}.get(h["overall"], "n"), E(h["at"][:16]), E(h["overall"]))
+            for h in hist[-96:]) or "<i class=n></i>" * 48
+        word = {"OK": "Working", "WARN": "Working, with warnings", "FAIL": "Not working"}.get(state, "Unreachable")
+        wcls = {"OK": "ok", "WARN": "warn"}.get(state, "bad")
+        failed = [c["id"].replace("_", " ") for c in ((Cache.exports.get(name) or {}).get("status") or {}).get("checks", [])
+                  if not c["ok"]]
+        out.append(f"<section class=server><div class=name><b>{E(srv.get('location') or name)}</b>"
+                   f"<span class='state {wcls}'>{word}</span></div>"
+                   f"<div class=tape aria-label='last 8 hours of checks'>{cells}</div>"
+                   f"<div class=legend><span>8 hours ago</span><span>{E(name)} · {E(srv.get('provider', ''))} · "
+                   f"€{srv.get('monthly_cost_eur', 0):.2f}/mo</span><span>now</span></div>"
+                   + (f"<p class='sub bad'>Failing: {E(', '.join(failed))}</p>" if failed else "")
+                   + (f"<p class='sub bad'>{E(Cache.errors[name])}</p>" if name in Cache.errors else "")
+                   + "</section>")
+
+    out.append("<h2>Family</h2><div class=list>")
+    users = sorted(st.users.values(), key=lambda u: (u["status"] != "active", u["name"]))
+    if not users:
+        out.append("<div class=empty>Nobody yet. Add the first person with the button below.</div>")
+    for u in users:
+        ls = _last_seen(st, u["name"])
+        age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(ls)).total_seconds() if ls else None
+        dot = "on" if age is not None and age < 900 else "recent" if age is not None and age < 86400 else ""
+        if u["status"] != "active":
+            out.append(f"<div class='item off'><span class=dot></span><div class=grow><div class=t>{E(u['name'])}</div>"
+                       f"<div class=sub>access removed</div></div></div>")
+            continue
+        out.append(f"<a class=item href='/user/{E(u['name'])}'><span class='dot {dot}'></span><div class=grow>"
+                   f"<div class=t>{E(u['name'])}</div><div class=sub>{'last connected ' + _rel(ls) if ls else 'not connected yet'}</div></div>"
+                   f"<span class=chev>&rsaquo;</span></a>")
+    out.append("</div>")
+
+    reps = sorted((r for ex in Cache.exports.values() if ex for r in ex.get("reports", [])),
+                  key=lambda r: r.get("received_at", ""), reverse=True)[:6]
+    out.append("<h2>Tests from phones</h2><div class=list>")
+    if not reps:
+        out.append("<div class=empty>No tests yet. Send someone their test link after they connect.</div>")
+    for r in reps:
+        net = r.get("client_network") or {}
+        opname = net.get("name") or "operator unknown"
+        out.append(f"<div class='test {E(r.get('verdict', ''))}'><div><b>{E(r['user'])}</b> "
+                   f"<span class=sub>{_rel(r['received_at'])} · {E(opname)}"
+                   f"{' (AS' + str(net['asn']) + ')' if net.get('asn') else ''} · {E(r['transport'])}</span></div>"
+                   f"<div class=nums><span><b>{_fmt(r['latency_ms'].get('median'), 'ms')}</b></span>"
+                   f"<span>&darr; <b>{_fmt(r.get('download_mbps'), 'Mbit/s')}</b></span>"
+                   f"<span>&uarr; <b>{_fmt(r.get('upload_mbps'), 'Mbit/s')}</b></span>"
+                   f"<span><b>{_fmt(r['stability'].get('loss_pct'), '%')}</b> loss</span></div></div>")
+    out.append("</div>")
+
+    out.append(f"""<dialog id=add><form method=post action='/users'>{_csrf()}
+<label for=nm>Add a family member</label>
+<input id=nm name=name required autocomplete=off autocapitalize=none pattern='[a-z0-9][a-z0-9\\-]{{0,30}}' placeholder='e.g. mom'>
+<p class=sub style='margin-top:8px'>A short nickname in small letters. Don't use full names.</p>
+<div class=row><button type=button class=quiet onclick="this.closest('dialog').close()">Cancel</button>
+<button data-busy='Adding…'>Add</button></div></form></dialog>""")
+    dock = (f"<form method=post action='/refresh' style='flex:1;display:flex'>{_csrf()}"
+            f"<button class=quiet style='flex:1' data-busy='Checking…'>Check now</button></form>"
+            "<button onclick=\"document.getElementById('add').showModal();document.getElementById('nm').focus()\">"
+            "Add person</button>")
+    return "".join(out), dock
 
 
 def view_user(st: State, name: str) -> str:
     u = st.user(name)
     if u["status"] != "active":
-        raise StateError(f"{name} is {u['status']}")
+        raise StateError(f"{name} no longer has access")
     d = profiles.build(st, name)
-    msgs = [("1. Instructions (iPhone, Persian)", (d / "1-instructions-ios-fa.txt").read_text(), "rtl"),
-            ("1. Instructions (Android, Persian)", (d / "1-instructions-android-fa.txt").read_text(), "rtl"),
-            ("2. Configuration — send exactly as-is", (d / "2-config-import.txt").read_text(), "ltr"),
-            ("3. Test link", (d / "3-test-link-fa.txt").read_text(), "rtl")]
-    out = ["<p class=muted>Send these in order through a private chat. Each box: tap <b>Share</b> to send "
-           "directly (e.g. WhatsApp/Telegram) or <b>Copy</b>.</p>"]
-    for i, (title, text, direction) in enumerate(msgs):
-        out.append(f"<div class=card><b>{E(title)}</b>"
-                   f"<textarea id=m{i} dir={direction} readonly>{E(text)}</textarea>"
-                   f"<div class=row><button onclick=\"cp('m{i}')\">Copy</button>"
-                   f"<button class=green onclick=\"sh('m{i}')\">Share…</button></div></div>")
-    svg = profiles.qr_svg((d / "2-config-import.txt").read_text())
+    ios = (d / "1-instructions-ios-fa.txt").read_text()
+    android = (d / "1-instructions-android-fa.txt").read_text()
+    cfg = (d / "2-config-import.txt").read_text()
+    test = (d / "3-test-link-fa.txt").read_text()
+    ls = _last_seen(st, name)
+    out = [f"<h1>{E(name)}</h1><p class=sub>{'Last connected ' + _rel(ls) if ls else 'Not connected yet'}</p>",
+           "<h2>Send these three messages, in order</h2>",
+           "<p class=sub>Tap Share and pick WhatsApp or Telegram. Each message is marked done after you share it.</p>"]
+    steps = [
+        ("How to set up", "Persian instructions", None),
+        ("The connection", "Send exactly as-is. They copy it into Hiddify.", cfg),
+        ("The test link", "They tap it once while connected.", test),
+    ]
+    out.append(f"""<div class=step id=s1><span class=n data-n=1></span><b>{steps[0][0]}</b>
+<div><div class=seg role=group aria-label='Phone type'>
+<button type=button aria-pressed=true onclick="pick(this,'ios')">iPhone</button>
+<button type=button aria-pressed=false onclick="pick(this,'android')">Android</button></div></div>
+<div class=acts><button onclick="sh('s1')">Share</button><button class=quiet onclick="cp('s1')">Copy</button></div>
+<textarea id=t-ios readonly>{E(ios)}</textarea><textarea id=t-android readonly>{E(android)}</textarea></div>""")
+    for i, (title, hint, text) in enumerate(steps[1:], start=2):
+        out.append(f"""<div class=step id=s{i}><span class=n data-n={i}></span><b>{title}</b>
+<div class=preview dir=auto>{E(hint)}</div>
+<div class=acts><button onclick="sh('s{i}')">Share</button><button class=quiet onclick="cp('s{i}')">Copy</button></div>
+<textarea id=t-s{i} readonly>{E(text)}</textarea></div>""")
+    svg = profiles.qr_svg(cfg)
     if svg:
-        out.append(f"<div class=card><b>QR (for in-person setup: Hiddify → + → Scan QR)</b><br>{svg}</div>")
-    awg = "".join(f"<a class='btn grey' href='/user/{E(name)}/awg/{srv['index']}'>awg-S{srv['index']}.conf</a> "
+        out.append(f"<details><summary>Show QR code (setting up in person)</summary><div class=qr>"
+                   f"<p class=sub>In Hiddify: + &rarr; Scan QR code.</p>{svg}</div></details>")
+    awg = "".join(f"<a class='btn quiet' href='/user/{E(name)}/awg/{srv['index']}'>Backup file {srv['index']}</a> "
                   for srv in sorted(st.servers.values(), key=lambda s: s["index"]))
-    out.append(f"<div class=card><b>Fallback: AmneziaWG files</b><div class=muted>Only if REALITY is blocked. "
-               f"Send the file; user opens it with Hiddify.</div><div style='margin-top:8px'>{awg}</div></div>")
-    out.append(f"<h2>Danger zone</h2><div class=card><div class=row>"
-               f"<form method=post action='/user/{E(name)}/rotate' onsubmit=\"return confirm('Issue new credentials? "
-               f"The old config stops working immediately; you must re-send message 2.')\">{_csrf()}"
-               f"<button class=grey>Rotate credentials</button></form>"
-               f"<form method=post action='/user/{E(name)}/revoke' onsubmit=\"return confirm('Revoke {E(name)}? "
-               f"Their access stops immediately.')\">{_csrf()}<button class=red>Revoke</button></form></div></div>")
+    out.append(f"<details><summary>If the connection stops working</summary><p class=sub>Send the backup file "
+               f"(AmneziaWG). They open it and choose Hiddify.</p><div class=row>{awg}</div></details>")
+    out.append(f"""<div class=danger-zone><b>Access</b>
+<p class=sub>New link: use if their phone was lost or the message was forwarded. The old link stops working.</p>
+<div class=row>
+<form method=post action='/user/{E(name)}/rotate' onsubmit="return confirm('Make a new link for {E(name)}? The old one stops working right away.')">{_csrf()}<button class=quiet style='width:100%' data-busy='Making…'>Make new link</button></form>
+<form method=post action='/user/{E(name)}/revoke' onsubmit="return confirm('Remove access for {E(name)}? Their connection stops right away.')">{_csrf()}<button class=danger style='width:100%' data-busy='Removing…'>Remove access</button></form>
+</div></div>""")
     out.append("""<script>
-function cp(id){const t=document.getElementById(id);t.select();t.setSelectionRange(0,1e6);
- (navigator.clipboard?navigator.clipboard.writeText(t.value):Promise.reject()).then(()=>alert('Copied'),
- ()=>{document.execCommand('copy');alert('Copied')});}
-function sh(id){const v=document.getElementById(id).value;
- if(navigator.share){navigator.share({text:v}).catch(()=>{});}else{cp(id);}}
+let os='ios';
+function pick(b,v){os=v;b.parentNode.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x===b));}
+function txt(id){return id==='s1'?document.getElementById('t-'+os).value:document.getElementById('t-'+id).value;}
+function done(id){document.getElementById(id).classList.add('done');}
+function cp(id){const v=txt(id);
+ const ok=()=>{done(id);};
+ if(navigator.clipboard){navigator.clipboard.writeText(v).then(ok,()=>{});}
+ else{const t=document.createElement('textarea');t.value=v;document.body.appendChild(t);t.select();document.execCommand('copy');t.remove();ok();}}
+function sh(id){const v=txt(id);
+ if(navigator.share){navigator.share({text:v}).then(()=>done(id)).catch(()=>{});}else{cp(id);}}
 </script>""")
     return "".join(out)
 
@@ -227,8 +386,8 @@ class Handler(BaseHTTPRequestHandler):
             parts = [p for p in url.path.split("/") if p]
             if not parts:
                 with LOCK:
-                    body = view_home(st)
-                return self._send(200, _page("resilient-connect", body, flash, err))
+                    body, dock = view_home(st)
+                return self._send(200, _page("resilient-connect", body, flash, err, dock=dock))
             if parts == ["report"]:
                 with LOCK:
                     if Cache.at is None:
@@ -237,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 2 and parts[0] == "user":
                 with LOCK:
                     body = view_user(st, parts[1])
-                return self._send(200, _page(f"Onboarding: {parts[1]}", body, flash, err))
+                return self._send(200, _page(parts[1], body, flash, err, back=True))
             if len(parts) == 4 and parts[0] == "user" and parts[2] == "awg":
                 srv = next(s for s in st.servers.values() if str(s["index"]) == parts[3])
                 conf = render.awg_client_conf(st, parts[1], srv["name"]).encode()
@@ -268,19 +427,19 @@ class Handler(BaseHTTPRequestHandler):
                     ops.add_user(st, name)
                     remote.push_all(st)
                     _collect(st, refresh=False)
-                    return self._redirect(f"/user/{name}", f"User {name} created and applied on all servers.")
+                    return self._redirect(f"/user/{name}", f"{name} added. Now send the three messages.")
                 if parts == ["refresh"]:
                     _collect(st, refresh=True)
-                    return self._redirect("/", "Checks completed.")
+                    return self._redirect("/", "Checked just now.")
                 if len(parts) == 3 and parts[0] == "user" and parts[2] in ("revoke", "rotate"):
                     name = parts[1]
                     if parts[2] == "revoke":
                         ops.revoke_user(st, name)
                         remote.push_all(st)
-                        return self._redirect("/", f"{name} revoked on all servers.")
+                        return self._redirect("/", f"Access removed for {name}.")
                     ops.rotate_user(st, name)
                     remote.push_all(st)
-                    return self._redirect(f"/user/{name}", "New credentials issued. Re-send message 2 (and 3).")
+                    return self._redirect(f"/user/{name}", "New link made. Send messages 2 and 3 again.")
             return self._send(404, _page("Not found", ""))
         except StateError as e:
             return self._redirect("/", str(e), error=True)

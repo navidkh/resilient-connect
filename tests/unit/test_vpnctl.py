@@ -315,7 +315,7 @@ def test_webui_auth_csrf_and_user_flow(st, monkeypatch):
         assert req("/", login=None)[0] == 403
         assert req("/", login="someone@else.com")[0] == 403
         code, body, _ = req("/")
-        assert code == 200 and "Add user" in body and "s1" in body
+        assert code == 200 and "Add person" in body and "s1" in body
         # CSRF required
         assert req("/users", data=b"name=mom")[0] == 403
         tok = urllib.parse.quote(webui.CSRF)
