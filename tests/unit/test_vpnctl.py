@@ -317,7 +317,8 @@ def test_webui_auth_csrf_and_user_flow(st, monkeypatch):
         code, body, _ = req("/")
         assert code == 200 and "Add person" in body and "s1" in body
         # CSRF required
-        assert req("/users", data=b"name=mom")[0] == 403
+        code, _, hdr = req("/users", data=b"name=mom")
+        assert code == 303 and "e=1" in hdr["Location"] and "mom" not in State.load().users
         tok = urllib.parse.quote(webui.CSRF)
         code, _, hdr = req("/users", data=f"name=mom&csrf={tok}".encode())
         assert code == 303 and hdr["Location"].startswith("/user/mom")

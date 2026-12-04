@@ -26,7 +26,17 @@ from .state import State, StateError
 
 E = html.escape
 LOCK = threading.Lock()
-CSRF = secrets.token_urlsafe(24)
+CSRF = secrets.token_urlsafe(24)  # replaced at startup by a persistent token (see serve())
+
+
+def _persistent_csrf(st: State) -> str:
+    """Survives UI restarts, so an open page doesn't break after an update."""
+    import os
+    f = st.root / "ui_csrf"
+    if not f.exists():
+        f.write_text(secrets.token_urlsafe(24))
+        os.chmod(f, 0o600)
+    return f.read_text().strip()
 
 CSS = """
 :root{
@@ -420,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(413, b"too large", "text/plain")
         form = urllib.parse.parse_qs(self.rfile.read(length).decode())
         if not secrets.compare_digest(form.get("csrf", [""])[0], CSRF):
-            return self._send(403, _page("Forbidden", "<p>Stale form. Reload the page.</p>"))
+            return self._redirect("/", "The page was out of date. Please try again.", error=True)
         parts = [p for p in urllib.parse.urlparse(self.path).path.split("/") if p]
         try:
             with LOCK:
@@ -459,6 +469,8 @@ def serve(host: str = "127.0.0.1", port: int = 8787) -> None:
     if host not in ("127.0.0.1", "::1", "localhost"):
         raise StateError("The UI only binds to localhost; publish it with `tailscale serve`.")
     Handler.allowed = allowed
+    global CSRF
+    CSRF = _persistent_csrf(st)
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.daemon_threads = True
     print(f"vpnctl UI on http://{host}:{port} (allowed: {', '.join(allowed)})", flush=True)
