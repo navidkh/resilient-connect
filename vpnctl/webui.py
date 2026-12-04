@@ -201,9 +201,12 @@ def view_home(st: State) -> tuple[str, str]:
         _collect(st, refresh=False)
     servers = sorted(st.servers.items())
     states = [((Cache.exports.get(n) or {}).get("status") or {}).get("overall", "UNREACHABLE") for n, _ in servers]
+    working = [s in ("OK", "WARN") for s in states]  # WARN = users can connect, a non-critical check failed
     if servers and all(s == "OK" for s in states):
         head, cls = "The line is open", "ok"
-    elif any(s == "OK" for s in states):
+    elif servers and all(working):
+        head, cls = "The line is open (with warnings)", "warn"
+    elif any(working):
         head, cls = "Partly open", "warn"
     elif servers:
         head, cls = "The line is down", "bad"
