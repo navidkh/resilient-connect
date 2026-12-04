@@ -15,8 +15,11 @@ systemctl enable --now tailscaled
 if ! tailscale status >/dev/null 2>&1; then
   echo ">>> Open the login URL below on your phone/laptop and approve this server in your Tailscale account."
   # netfilter off: our nftables ruleset stays authoritative; no exit node / subnet routes needed
-  tailscale up --netfilter-mode=off --ssh=false --hostname=vpn-admin
+  tailscale up --netfilter-mode=off --ssh=false --hostname=vpn-admin --accept-dns=false
 fi
+# The VPN server must keep its normal resolver: MagicDNS (100.100.100.100) would route every DNS
+# query over tailscale0, which this server is not allowed to open connections into.
+tailscale set --accept-dns=false
 
 LOGIN="$(tailscale status --json | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["User"][str(d["Self"]["UserID"])]["LoginName"])')"
 echo "Tailscale login of this node's owner: $LOGIN"

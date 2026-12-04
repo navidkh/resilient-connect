@@ -200,6 +200,7 @@ def agent_config(st: State, server: str) -> dict:
         "xray_port": srv["xray"]["port"],
         "xray_api": "127.0.0.1:10085",
         "self_probe": probe_params(srv),
+        "reality_target": srv["xray"]["reality"]["target"],
         "peer_probes": [probe_params(s) for n, s in st.servers.items() if n != server],
         "alerts": st.config["alerts"],
         "asn_lookup": bool(st.config.get("privacy", {}).get("asn_lookup", True)),

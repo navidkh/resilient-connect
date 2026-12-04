@@ -615,6 +615,21 @@ def run_checks(cfg: dict, include_peers: bool = True) -> dict:
         checks.append(_check("xray_port", True, f"tcp/{cfg['xray_port']} listening"))
     except OSError as e:
         checks.append(_check("xray_port", False, str(e)))
+    # REALITY needs the camouflage site for every handshake: DNS + TCP to it must work from here
+    target, _, tport = cfg.get("reality_target", cfg["self_probe"]["sni"] + ":443").rpartition(":")
+    tport = int(tport or 443)
+    try:
+        t0 = time.time()
+        addr = socket.getaddrinfo(target, tport, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+        checks.append(_check("dns_resolve", True, f"{target} -> {addr}", value=round((time.time() - t0) * 1000)))
+        try:
+            socket.create_connection((addr, tport), timeout=5).close()
+            checks.append(_check("reality_target_reachable", True, f"{target}:{tport} reachable"))
+        except OSError as e:
+            checks.append(_check("reality_target_reachable", False, f"{target}:{tport} {e}"))
+    except OSError as e:
+        checks.append(_check("dns_resolve", False, f"cannot resolve {target}: {e} (check /etc/resolv.conf, "
+                                                   f"Tailscale MagicDNS must be off: tailscale set --accept-dns=false)"))
     for tr in ("tcp", "xhttp"):
         p = dict(cfg["self_probe"], host="127.0.0.1")
         r = reality_probe(p, tr, cfg["diag_ip"])

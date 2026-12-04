@@ -134,7 +134,8 @@ def agent():
     ex = json.loads((WORK / "export.json").read_text())
     st = ex["status"]
     by = {c["id"]: c for c in st["checks"]}
-    for cid in ("reality_tcp_selfprobe", "reality_xhttp_selfprobe", "cdn_origin_selfprobe",
+    for cid in ("dns_resolve", "reality_target_reachable",
+                "reality_tcp_selfprobe", "reality_xhttp_selfprobe", "cdn_origin_selfprobe",
                 "xray_port", "awg_interface", "awg_port",
                 "awg_peers", "firewall", "diag_reality-tcp", "diag_awg"):
         check(f"agent check {cid}", by.get(cid, {}).get("ok"), json.dumps(by.get(cid)))
