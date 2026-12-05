@@ -20,9 +20,9 @@ PIDS=()
 
 cleanup() {
   for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
-  for ns in rc-cli rc-srv rc-net; do ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null || true; done
+  for ns in rc-cli rc-cli2 rc-srv rc-net; do ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null || true; done
   sleep 0.5
-  for ns in rc-cli rc-srv rc-net; do ip netns del "$ns" 2>/dev/null || true; done
+  for ns in rc-cli rc-cli2 rc-srv rc-net; do ip netns del "$ns" 2>/dev/null || true; done
 }
 trap cleanup EXIT
 log() { printf '\033[1;34m[e2e]\033[0m %s\n' "$*"; }
@@ -38,6 +38,12 @@ ip link set v-cli netns rc-cli; ip link set v-srv-c netns rc-srv
 ip link add v-net type veth peer name v-srv-n
 ip link set v-net netns rc-net; ip link set v-srv-n netns rc-srv
 ip -n rc-cli addr add 45.90.0.2/24 dev v-cli; ip -n rc-cli link set v-cli up
+# a second phone on another network, for the device-limit test
+ip netns add rc-cli2; ip -n rc-cli2 link set lo up
+ip link add v-cli2 type veth peer name v-srv-c2
+ip link set v-cli2 netns rc-cli2; ip link set v-srv-c2 netns rc-srv
+ip -n rc-cli2 addr add 45.92.0.2/24 dev v-cli2; ip -n rc-cli2 link set v-cli2 up
+ip -n rc-srv addr add 45.92.0.1/24 dev v-srv-c2; ip -n rc-srv link set v-srv-c2 up
 ip -n rc-srv addr add 45.90.0.1/24 dev v-srv-c; ip -n rc-srv link set v-srv-c up
 ip -n rc-srv addr add 45.91.0.1/24 dev v-srv-n; ip -n rc-srv link set v-srv-n up
 ip -n rc-net addr add 45.91.0.2/24 dev v-net; ip -n rc-net link set v-net up
@@ -76,6 +82,7 @@ CDN_PIN="$(openssl x509 -in /etc/xray/cdn.crt -outform DER | sha256sum | awk '{p
 export CDN_PIN
 "${VPNCTL[@]}" user add mom --no-push >/dev/null
 "${VPNCTL[@]}" user add dad --no-push >/dev/null
+"${VPNCTL[@]}" user limit mom 1 --no-push >/dev/null
 "${VPNCTL[@]}" server render s1 >/dev/null
 GEN="$VPNCTL_HOME/out/servers/s1"
 
@@ -99,7 +106,7 @@ start_server() {
   ip netns exec rc-srv "$XRAY_BIN" run -c "$GEN/xray.json" >"$WORK/xray.log" 2>&1 & XRAY_PID=$!; PIDS+=("$XRAY_PID")
   if [[ -z "${AGENT_PID:-}" ]]; then
     mkdir -p "$WORK/agentstate"
-    VPN_AGENT_CONFIG="$GEN/agent.json" VPN_AGENT_STATE="$WORK/agentstate" \
+    VPN_AGENT_CONFIG="$GEN/agent.json" VPN_AGENT_STATE="$WORK/agentstate" VPN_AGENT_LIMIT_INTERVAL=2 \
       ip netns exec rc-srv python3 "$REPO/server/agent/vpn_agent.py" serve >"$WORK/agent.log" 2>&1 & AGENT_PID=$!; PIDS+=("$AGENT_PID")
   fi
   sleep 2
@@ -117,6 +124,7 @@ start_clients() {
     ip netns exec rc-cli "$XRAY_BIN" run -c "$WORK/xh-$u.json" >"$WORK/xh-$u.log" 2>&1 & PIDS+=($!)
     ip netns exec rc-cli "$XRAY_BIN" run -c "$WORK/cdn-$u.json" >"$WORK/cdn-$u.log" 2>&1 & PIDS+=($!)
   done
+  ip netns exec rc-cli2 "$SINGBOX_BIN" run -c "$WORK/sb-mom2.json" >"$WORK/sb-mom2.log" 2>&1 & PIDS+=($!)
   log "client: AmneziaWG (mom)"
   ip netns exec rc-cli "$AWG_GO_BIN" awgc0
   for _ in $(seq 20); do ip -n rc-cli link show awgc0 &>/dev/null && break; sleep 0.2; done
@@ -136,6 +144,8 @@ start_clients
 log "running assertions"
 export WORK REPO
 ip netns exec rc-cli python3 "$HERE/assertions.py" phase1
+log "device limit (mom: 1 device; a second device on another IP must be refused)"
+ip netns exec rc-cli python3 "$HERE/assertions.py" limits
 
 log "browser-side diagnostic page logic (node, through AmneziaWG)"
 if command -v node >/dev/null; then

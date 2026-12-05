@@ -327,6 +327,10 @@ def test_webui_auth_csrf_and_user_flow(st, monkeypatch):
         code, body, hdr = req("/user/mom/awg/1")
         assert code == 200 and "[Interface]" in body and "attachment" in hdr["Content-Disposition"]
         assert req("/report")[0] == 200
+        code, _, hdr = req("/user/mom/limit", data=f"devices=2&csrf={tok}".encode())
+        assert code == 303 and State.load().users["mom"]["max_devices"] == 2
+        code, body, _ = req("/user/mom")
+        assert "Devices: up to 2" in body
         # invalid name is rejected, not crashing
         code, _, hdr = req("/users", data=f"name=Bad%20Name&csrf={tok}".encode())
         assert code == 303 and "e=1" in hdr["Location"]
@@ -430,3 +434,52 @@ def test_cloudflare_is_not_reported_as_operator():
     tbl = {"1.1.1.1": {"asn": 197207, "name": "MCI", "cc": "IR"},
            "104.16.0.1": {"asn": 13335, "name": "CLOUDFLARENET", "cc": "US"}}
     assert vpn_agent.network_for_ips(["104.16.0.1", "1.1.1.1"], tbl.get)["asn"] == 197207
+
+
+# ------------------------------------------------------------------ device limits
+def test_device_limit_first_come_first_served(tmp_path, monkeypatch):
+    monkeypatch.setattr(vpn_agent, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(vpn_agent, "send_alert", lambda cfg, text: alerts.append(text))
+    alerts, applied = [], {}
+    lim = vpn_agent.DeviceLimiter(run=lambda cfg, user, ips: applied.__setitem__(user, set(ips)))
+    cfg = {"device_limits": {"mom": 2}, "xray_api": "x"}
+    A, B, C = "5.1.1.1", "5.1.1.2", "5.1.1.3"
+    t = 1000.0
+    lim.cycle(cfg, {"mom": [A]}, t)
+    lim.cycle(cfg, {"mom": [A, B]}, t + 15)
+    assert applied.get("mom", set()) == set()
+    s = lim.cycle(cfg, {"mom": [A, B, C, "0.0.0.0", "104.16.0.5"]}, t + 30)   # placeholder + Cloudflare ignored
+    assert applied["mom"] == {C} and s["mom"] == {"limit": 2, "connected": 2, "refused": 1}
+    assert len(alerts) == 1 and "mom" in alerts[0] and C not in alerts[0]       # no IPs in alerts
+    lim.cycle(cfg, {"mom": [A, B, C]}, t + 45)
+    assert len(alerts) == 1                                                       # no alert spam
+    # B leaves; after the grace period its slot goes to the waiting device C
+    lim.cycle(cfg, {"mom": [A, C]}, t + 60)
+    assert applied["mom"] == {C}
+    lim.cycle(cfg, {"mom": [A, C]}, t + 60 + vpn_agent.GRACE_S + 1)
+    assert applied["mom"] == set()
+    assert "5.1.1" not in (tmp_path / "devices.json").read_text()                # only counts persisted
+
+
+def test_device_limit_removed_unblocks(tmp_path, monkeypatch):
+    monkeypatch.setattr(vpn_agent, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(vpn_agent, "send_alert", lambda cfg, text: None)
+    applied = {}
+    lim = vpn_agent.DeviceLimiter(run=lambda cfg, user, ips: applied.__setitem__(user, set(ips)))
+    lim.cycle({"device_limits": {"mom": 1}, "xray_api": "x"}, {"mom": ["5.1.1.1", "5.1.1.2"]}, 1000)
+    assert applied["mom"] == {"5.1.1.2"}
+    lim.cycle({"device_limits": {}, "xray_api": "x"}, {}, 1015)
+    assert applied["mom"] == set()
+
+
+def test_device_limit_in_config(st):
+    ops.add_user(st, "mom")
+    ops.add_user(st, "dad")
+    with pytest.raises(StateError):
+        ops.set_device_limit(st, "mom", 50)
+    ops.set_device_limit(st, "mom", 2)
+    ag = render.agent_config(st, "s1")
+    assert ag["device_limits"] == {"mom": 2}
+    assert "RoutingService" in render.xray_server_config(st, "s1")["api"]["services"]
+    ops.set_device_limit(st, "mom", 0)
+    assert render.agent_config(st, "s1")["device_limits"] == {}

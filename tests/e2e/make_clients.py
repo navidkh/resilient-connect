@@ -32,6 +32,11 @@ for user, (sb_port, xh_port) in PORTS.items():
                                  "utls": {"enabled": True, "fingerprint": q["fp"]},
                                  "reality": {"enabled": True, "public_key": q["pbk"], "short_id": q["sid"]}}}]}
     (work / f"sb-{user}.json").write_text(json.dumps(sb, indent=1))
+    if user == "mom":  # same credentials on a second device with a different IP
+        sb2 = json.loads(json.dumps(sb))
+        sb2["inbounds"][0]["listen_port"] = 21086
+        sb2["outbounds"][0]["server"] = "45.92.0.1"   # runs in its own namespace/network
+        (work / "sb-mom2.json").write_text(json.dumps(sb2, indent=1))
 
     p, q = parse(backup)
     xh = {"log": {"loglevel": "warning"},

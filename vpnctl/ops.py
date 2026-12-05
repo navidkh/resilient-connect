@@ -201,5 +201,17 @@ def set_cdn(st: State, name: str, hostname: str | None, port: int = 2053) -> dic
     return srv
 
 
+def set_device_limit(st: State, name: str, limit: int) -> dict:
+    """Max simultaneous devices for a user (0 = unlimited). Counted as distinct client IPs."""
+    u = st.user(name)
+    if u["status"] != "active":
+        raise StateError(f"{name} is {u['status']}")
+    if not 0 <= int(limit) <= 20:
+        raise StateError("limit must be between 0 (unlimited) and 20")
+    u["max_devices"] = int(limit)
+    st.save()
+    return u
+
+
 def monthly_cost(st: State) -> float:
     return round(sum(float(s.get("monthly_cost_eur", 0)) for s in st.servers.values()), 2)

@@ -41,7 +41,7 @@ def xray_server_config(st: State, server: str, *, loglevel: str = "none",
                                             {"action": "block", "ip": PRIVATE_NETS}]
     cfg = {
         "log": {"loglevel": loglevel, "access": "none", "dnsLog": False},
-        "api": {"tag": "api", "services": ["StatsService"]},
+        "api": {"tag": "api", "services": ["StatsService", "RoutingService"]},
         "stats": {},
         "policy": {
             "levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True, "statsUserOnline": True,
@@ -205,6 +205,7 @@ def agent_config(st: State, server: str) -> dict:
         "alerts": st.config["alerts"],
         "asn_lookup": bool(st.config.get("privacy", {}).get("asn_lookup", True)),
         "users": [u["name"] for u in users],
+        "device_limits": {u["name"]: int(u.get("max_devices") or 0) for u in users if int(u.get("max_devices") or 0) > 0},
     }
 
 

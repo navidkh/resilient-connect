@@ -78,3 +78,20 @@ tools/install-ui.sh        # installs Tailscale (free plan), asks you to approve
 - **How it's exposed:** the UI binds to `127.0.0.1:8787`, and `tailscale serve` publishes it inside the tailnet with HTTPS (not Funnel, so it is never public).
 - **Who can use it:** only the Tailscale login(s) in `ui.allowed_logins`, checked through the `Tailscale-User-Login` header. Actions are POST requests with CSRF protection.
 - **Firewall:** Tailscale runs with `--netfilter-mode=off`, so the project's nftables rules stay in charge.
+
+## Device limits
+
+Limit how many devices may use one person's connection **at the same time**:
+
+```bash
+vpnctl user limit mom 2      # at most 2 devices at once
+vpnctl user limit mom 0      # no limit (default)
+```
+You can also set it in the admin UI: open the person, then **Devices**.
+
+How it works:
+- **First come, first served.** A device that's already connected keeps its slot. An extra device is refused, and you get an alert. When a device disconnects, its slot is freed after about 2 minutes.
+- **What counts as a device:** each different internet address with an active connection. Two phones on the same home Wi-Fi share one address, so they count as **one** device. A phone switching between Wi-Fi and mobile data keeps its slot during the 2-minute grace period.
+- **Only the blocked person is affected:** the refusal applies to that person's account only, never to other people who happen to share the same address. That matters on mobile networks, where many customers share one address.
+- **Not counted:** the CDN route (the server only sees Cloudflare there) and AmneziaWG (one AmneziaWG file can only run on one device at a time anyway).
+- **Privacy:** only counts are stored (`connected`, `refused`). IP addresses stay in memory only.

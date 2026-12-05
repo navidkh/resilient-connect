@@ -415,8 +415,133 @@ def _simple_page(fa: str, en: str) -> bytes:
             f'</body></html>').encode()
 
 
+# =============================================================== device limits
+CF_V4 = [ipaddress.ip_network(n) for n in (
+    "173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 "
+    "190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 "
+    "104.24.0.0/14 172.64.0.0/13 131.0.72.0/22").split()]
+LIMIT_INTERVAL = float(os.environ.get("VPN_AGENT_LIMIT_INTERVAL", "15"))
+GRACE_S = float(os.environ.get("VPN_AGENT_LIMIT_GRACE", "120"))   # a device keeps its slot this long after leaving
+BLOCK_S = 600                                                      # an extra device is re-evaluated after this
+
+
+def is_cloudflare(ip: str) -> bool:
+    try:
+        a = ipaddress.ip_address(ip)
+        return any(a in n for n in CF_V4)
+    except ValueError:
+        return False
+
+
+class DeviceLimiter:
+    """Max simultaneous devices per user, counted as distinct client IPs on the direct (REALITY) routes.
+
+    First come, first served: devices already connected keep their slot; an extra device is refused
+    (user-specific Xray routing rule, so nobody else behind the same IP is affected). Slots free up
+    GRACE_S after a device disconnects. Only counts are persisted; IP addresses stay in memory.
+    Not covered: the CDN route (the server only sees Cloudflare) and AmneziaWG (one key = one device
+    at a time by design)."""
+
+    def __init__(self, run=None):
+        self.allowed: dict[str, list[str]] = {}
+        self.blocked: dict[str, dict[str, float]] = {}
+        self.last_seen: dict[tuple[str, str], float] = {}
+        self.applied: dict[str, frozenset] = {}
+        self.run = run or self._xray_rules
+
+    def _xray_rules(self, cfg: dict, user: str, ips: frozenset) -> None:
+        tag = f"limit-{user}"
+        subprocess.run([XRAY_BIN, "api", "rmrules", f"--server={cfg['xray_api']}", tag],
+                       capture_output=True, timeout=5)
+        if ips:
+            rule = {"routing": {"rules": [{"ruleTag": tag, "user": [user], "source": sorted(ips),
+                                           "outboundTag": "block"}]}}
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                json.dump(rule, f)
+            try:
+                r = subprocess.run([XRAY_BIN, "api", "adrules", f"--server={cfg['xray_api']}", "-append", f.name],
+                                   capture_output=True, text=True, timeout=5)
+                if r.returncode != 0:
+                    raise RuntimeError(r.stderr.strip()[:200])
+            finally:
+                os.unlink(f.name)
+
+    def cycle(self, cfg: dict, online: dict[str, list[str]] | None = None, now: float | None = None) -> dict:
+        now = now or time.time()
+        limits = {u: int(n) for u, n in (cfg.get("device_limits") or {}).items() if int(n) > 0}
+        summary = {}
+        for user in set(self.applied) - set(limits):  # limit removed or user revoked
+            self._apply(cfg, user, frozenset())
+            self.allowed.pop(user, None)
+            self.blocked.pop(user, None)
+        for user, n in limits.items():
+            raw = online.get(user, []) if online is not None else xray_online_ips(cfg, user)
+            ips = [ip for ip in public_ips(raw) if not is_cloudflare(ip)]
+            for ip in ips:
+                self.last_seen[(user, ip)] = now
+            allowed = [ip for ip in self.allowed.get(user, []) if now - self.last_seen.get((user, ip), 0) < GRACE_S]
+            blocked = {ip: t for ip, t in self.blocked.get(user, {}).items() if t > now}
+            # a freed slot goes to a waiting (blocked) device first
+            for ip in sorted(blocked, key=blocked.get):
+                if len(allowed) >= n:
+                    break
+                allowed.append(ip)
+                del blocked[ip]
+            newly = []
+            for ip in ips:
+                if ip in allowed:
+                    continue
+                if ip in blocked:
+                    blocked[ip] = now + BLOCK_S  # still trying: keep it out
+                elif len(allowed) < n:
+                    allowed.append(ip)
+                else:
+                    blocked[ip] = now + BLOCK_S
+                    newly.append(ip)
+            self.allowed[user], self.blocked[user] = allowed, blocked
+            self._apply(cfg, user, frozenset(blocked))
+            if newly:
+                send_alert(cfg, f"Device limit: '{user}' tried {len(allowed) + len(blocked)} devices at once "
+                                f"(limit {n}); {len(newly)} extra device(s) refused.")
+            summary[user] = {"limit": n, "connected": len([ip for ip in allowed if ip in ips]),
+                             "refused": len(blocked)}
+        for k in [k for k, t in self.last_seen.items() if now - t > 3600]:
+            del self.last_seen[k]
+        try:
+            tmp = STATE_DIR / "devices.json.tmp"
+            tmp.write_text(json.dumps({"at": utcnow(), "users": summary}))
+            os.replace(tmp, STATE_DIR / "devices.json")
+        except OSError:
+            pass
+        return summary
+
+    def _apply(self, cfg: dict, user: str, ips: frozenset) -> None:
+        # re-applied every cycle while something is blocked: Xray forgets API-added rules when it restarts
+        if not ips and user not in self.applied:
+            return
+        try:
+            self.run(cfg, user, ips)
+            self.applied[user] = ips
+            if not ips:
+                self.applied.pop(user, None)
+        except Exception as e:
+            print(f"device limit apply failed for {user}: {e}", file=sys.stderr)
+
+
+def limiter_loop() -> None:
+    lim = DeviceLimiter()
+    while True:
+        try:
+            lim.cycle(LIVE.get())
+        except Exception as e:
+            print(f"device limiter error: {e}", file=sys.stderr)
+        time.sleep(LIMIT_INTERVAL)
+
+
 def serve(cfg: dict) -> None:
     servers = []
+    LIVE.get()
+    threading.Thread(target=limiter_loop, daemon=True).start()
     for lst in cfg["listeners"]:
         handler = type(f"H_{lst['transport']}", (DiagHandler,), {"transport": lst["transport"]})
         for attempt in range(30):  # the AWG address may appear a little after boot
@@ -755,8 +880,9 @@ def export(cfg: dict, n_reports: int = 200) -> dict:
     act = {}
     for user, proto, ls, b, _ in con.execute("SELECT * FROM activity"):
         act.setdefault(user, {})[proto] = {"last_seen": ls, "bytes": b}
+    devices = json.loads((STATE_DIR / "devices.json").read_text()) if (STATE_DIR / "devices.json").exists() else {}
     return {"server": cfg["server"], "exported_at": utcnow(), "status": status, "reports": reports,
-            "history": hist, "activity": act}
+            "history": hist, "activity": act, "devices": devices.get("users", {})}
 
 
 def main(argv=None):

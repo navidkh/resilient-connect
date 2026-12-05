@@ -259,8 +259,13 @@ def view_home(st: State) -> tuple[str, str]:
             out.append(f"<div class='item off'><span class=dot></span><div class=grow><div class=t>{E(u['name'])}</div>"
                        f"<div class=sub>access removed</div></div></div>")
             continue
+        lim = int(u.get("max_devices") or 0)
+        dev = next((((Cache.exports.get(n) or {}).get("devices") or {}).get(u["name"]) for n in st.servers
+                    if ((Cache.exports.get(n) or {}).get("devices") or {}).get(u["name"])), None)
+        devtxt = (f" · {dev['connected']}/{lim} devices" + (f", {dev['refused']} refused" if dev.get("refused") else "")
+                  if dev else (f" · up to {lim} devices" if lim else ""))
         out.append(f"<a class=item href='/user/{E(u['name'])}'><span class='dot {dot}'></span><div class=grow>"
-                   f"<div class=t>{E(u['name'])}</div><div class=sub>{'last connected ' + _rel(ls) if ls else 'not connected yet'}</div></div>"
+                   f"<div class=t>{E(u['name'])}</div><div class=sub>{'last connected ' + _rel(ls) if ls else 'not connected yet'}{E(devtxt)}</div></div>"
                    f"<span class=chev>&rsaquo;</span></a>")
     out.append("</div>")
 
@@ -331,6 +336,22 @@ def view_user(st: State, name: str) -> str:
                   for srv in sorted(st.servers.values(), key=lambda s: s["index"]))
     out.append(f"<details><summary>If the connection stops working</summary><p class=sub>Send the backup file "
                f"(AmneziaWG). They open it and choose Hiddify.</p><div class=row>{awg}</div></details>")
+    lim = int(u.get("max_devices") or 0)
+    dev = {}
+    for n in st.servers:
+        d = ((Cache.exports.get(n) or {}).get("devices") or {}).get(name)
+        if d:
+            dev = d
+    now_txt = (f"{dev.get('connected', 0)} connected now" + (f", {dev['refused']} refused" if dev.get("refused") else "")) \
+        if dev else "no data yet"
+    opts = "".join(f"<option value={i}{' selected' if i == lim else ''}>{'No limit' if i == 0 else i}</option>"
+                   for i in range(0, 11))
+    out.append(f"""<details{' open' if lim else ''}><summary>Devices: {'no limit' if not lim else f'up to {lim}'}</summary>
+<p class=sub>How many phones or computers may use {E(name)}'s connection at the same time ({E(now_txt)}).
+Extra devices are refused until one disconnects. Phones on the same Wi-Fi count as one device.</p>
+<form method=post action='/user/{E(name)}/limit'>{_csrf()}<div class=row>
+<select name=devices style='font:inherit;padding:12px;border-radius:12px;border:1.5px solid var(--line);background:var(--paper);color:var(--ink)'>{opts}</select>
+<button data-busy='Saving…'>Save</button></div></form></details>""")
     out.append(f"""<div class=danger-zone><b>Access</b>
 <p class=sub>New link: use if their phone was lost or the message was forwarded. The old link stops working.</p>
 <div class=row>
@@ -444,6 +465,12 @@ class Handler(BaseHTTPRequestHandler):
                 if parts == ["refresh"]:
                     _collect(st, refresh=True)
                     return self._redirect("/", "Checked just now.")
+                if len(parts) == 3 and parts[0] == "user" and parts[2] == "limit":
+                    n = int(form.get("devices", ["0"])[0] or 0)
+                    ops.set_device_limit(st, parts[1], n)
+                    remote.push_all(st)
+                    return self._redirect(f"/user/{parts[1]}",
+                                          f"{parts[1]}: " + (f"up to {n} device(s) at once." if n else "no device limit."))
                 if len(parts) == 3 and parts[0] == "user" and parts[2] in ("revoke", "rotate"):
                     name = parts[1]
                     if parts[2] == "revoke":

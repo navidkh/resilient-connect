@@ -139,9 +139,14 @@ def cmd_user(args):
     elif args.action == "profile":
         d = profiles.build(st, args.name)
         print(f"Onboarding package: {d}")
+    elif args.action == "limit":
+        ops.set_device_limit(st, args.name, args.devices)
+        _push(st, args)
+        print(f"{args.name}: " + (f"at most {args.devices} device(s) at the same time" if args.devices else "unlimited devices"))
     elif args.action == "list":
         for u in sorted(st.users.values(), key=lambda u: u["created"]):
-            print(f"{u['name']:12} {u['status']:8} created {u['created']}  {u.get('note', '')}")
+            lim = u.get("max_devices") or 0
+            print(f"{u['name']:12} {u['status']:8} devices={'unlimited' if not lim else lim:<9} created {u['created']}  {u.get('note', '')}")
     elif args.action == "links":
         for remark, link in render.vless_links(st, args.name):
             print(link)
@@ -297,6 +302,10 @@ def build_parser() -> argparse.ArgumentParser:
         x.add_argument("--no-push", action="store_true")
     for a in ("profile", "links"):
         usub.add_parser(a).add_argument("name")
+    ul = usub.add_parser("limit", help="max devices at the same time (0 = unlimited)")
+    ul.add_argument("name")
+    ul.add_argument("devices", type=int)
+    ul.add_argument("--no-push", action="store_true")
     usub.add_parser("list")
     u.set_defaults(fn=cmd_user)
 

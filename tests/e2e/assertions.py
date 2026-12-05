@@ -11,12 +11,12 @@ WORK = Path(os.environ["WORK"])
 STATE = Path(os.environ["VPNCTL_HOME"])
 DIAG = "http://203.0.113.10"
 VIA = {"mom-vision": 21080, "mom-xhttp": 21081, "dad-vision": 21082, "dad-xhttp": 21083,
-       "mom-cdn": 21084, "dad-cdn": 21085}
+       "mom-cdn": 21084, "dad-cdn": 21085, "mom-device2": 21086}
 results = []
 
 
 def curl(url, via=None, data=None, timeout=10, extra=()):
-    cmd = ["curl", "-sS", "-m", str(timeout), "-o", "-", "-w", "\n%{http_code}"]
+    cmd = (["ip", "netns", "exec", "rc-cli2"] if via == "mom-device2" else []) + ["curl", "-sS", "-m", str(timeout), "-o", "-", "-w", "\n%{http_code}"]
     if via:
         cmd += ["-x", f"socks5h://127.0.0.1:{VIA[via]}"]
     if data is not None:
@@ -105,6 +105,38 @@ def phase1():
     check("client still reaches server endpoint directly", direct)
 
 
+def limits():
+    # Device 1 keeps a long-lived connection open (like a phone with Hiddify connected), so the
+    # limiter sees it. Device 2 may get one request through before the limiter notices it;
+    # within a few cycles it must be refused while device 1 keeps working.
+    env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+    hold = subprocess.Popen(["curl", "-s", "-o", "/dev/null", "--limit-rate", "100k", "-x",
+                             f"socks5h://127.0.0.1:{VIA['mom-vision']}", f"{DIAG}/api/down?bytes=20000000"], env=env)
+    time.sleep(6)
+    # device 2 also has Hiddify running (an open connection), then keeps trying new requests
+    hold2 = subprocess.Popen(["ip", "netns", "exec", "rc-cli2", "curl", "-s", "-o", "/dev/null", "--limit-rate",
+                              "100k", "-x", f"socks5h://127.0.0.1:{VIA['mom-device2']}",
+                              f"{DIAG}/api/down?bytes=20000000"], env=env)
+    time.sleep(1)
+    refused = False
+    for _ in range(15):
+        code, _ = curl("http://45.91.0.2/", via="mom-device2", timeout=5)
+        if code != 200:
+            refused = True
+            break
+        time.sleep(2)
+    check("device limit: second device of mom is refused", refused)
+    code, _ = curl("http://45.91.0.2/", via="mom-vision")
+    check("device limit: mom's first device keeps working", code == 200, str(code))
+    code, _ = curl("http://45.91.0.2/", via="dad-vision")
+    check("device limit: other users unaffected", code == 200, str(code))
+    st = json.loads((WORK / "agentstate" / "devices.json").read_text())
+    check("device limit: counts recorded", st["users"].get("mom", {}).get("refused", 0) >= 1, json.dumps(st))
+    check("device limit: no IPs persisted", "45.90.0" not in json.dumps(st))
+    hold.terminate()
+    hold2.terminate()
+
+
 def phase2():
     for _ in range(30):
         if curl(f"{DIAG}/healthz", via="mom-vision", timeout=3)[0] == 200:
@@ -159,7 +191,7 @@ def agent():
 
 
 if __name__ == "__main__":
-    {"phase1": phase1, "phase2": phase2, "agent": agent}[sys.argv[1]]()
+    {"phase1": phase1, "phase2": phase2, "agent": agent, "limits": limits}[sys.argv[1]]()
     failed = [n for n, ok in results if not ok]
     print(f"  -> {len(results) - len(failed)}/{len(results)} passed")
     sys.exit(1 if failed else 0)
