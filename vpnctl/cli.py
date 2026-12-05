@@ -101,6 +101,15 @@ def cmd_server(args):
                   f"SSL/TLS mode 'Full'.\nThen: vpnctl push, and re-send message 2 to users (adds S{srv['index']}-CDN).")
         else:
             print("CDN route disabled. Run: vpnctl push")
+    elif args.action == "set-hy2-domain":
+        dom = None if args.domain in ("off", "none") else args.domain
+        ops.set_hy2_domain(st, args.name, dom)
+        if dom:
+            print(f"Hysteria2 for {args.name} will use a Let's Encrypt certificate for {dom}.\n"
+                  "No DNS record is needed for this name. Needs a Cloudflare API token on the server in "
+                  "/etc/vpn-acme/cloudflare.token (see docs/CDN.md). Then: vpnctl push; in Hiddify tap refresh.")
+        else:
+            print("Hysteria2 back to its self-signed certificate. Run: vpnctl push")
     elif args.action == "render":
         d = st.out_dir("servers", args.name)
         for fname, data in remote.generated_files(st, args.name).items():
@@ -286,6 +295,9 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("name")
     sc.add_argument("hostname", help="Cloudflare-proxied hostname, or 'off'")
     sc.add_argument("--port", type=int, default=2053)
+    sh = ssub.add_parser("set-hy2-domain", help="real certificate for Hysteria2 (removes the 'insecure' label)")
+    sh.add_argument("name")
+    sh.add_argument("domain", help="e.g. h2.example.com, or 'off'")
     sn = ssub.add_parser("set-sni")
     sn.add_argument("name")
     sn.add_argument("domain")

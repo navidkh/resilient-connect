@@ -11,6 +11,7 @@
 #   install.sh apply      install generated configs and reload services (no downtime for AWG peers)
 #   install.sh snapshot   write an age-encrypted snapshot of server config + agent DB
 #   install.sh selftest   run health checks once and print the result
+#   install.sh hy2-renew  renew the Hysteria2 Let's Encrypt certificate if due (daily timer)
 set -Eeuo pipefail
 umask 077
 
@@ -235,7 +236,7 @@ do_agent() {
   install -d -m 700 /etc/vpn-agent /var/lib/vpn-agent
   local u
   for u in vpn-agent-diag.service vpn-agent-check.service vpn-agent-check.timer \
-           vpn-agent-report.service vpn-backup.service vpn-backup.timer; do
+           vpn-agent-report.service vpn-backup.service vpn-backup.timer vpn-hy2-renew.service vpn-hy2-renew.timer; do
     install -m 644 "$HERE/systemd/$u" "/etc/systemd/system/$u"
   done
   sed "s/@REPORT_HOUR@/${REPORT_HOUR_UTC}/" "$HERE/systemd/vpn-agent-report.timer" \
@@ -256,8 +257,56 @@ do_cdn_cert() {
   chmod 640 /etc/xray/cdn.key /etc/xray/cdn.crt
 }
 
+ACME_DIR=/etc/vpn-acme
+CF_TOKEN_FILE="$ACME_DIR/cloudflare.token"
+
+# Real certificate for Hysteria2 via Let's Encrypt DNS-01 through Cloudflare. The name never needs
+# an A record, so the CDN domain is not linked to this server's IP. Returns 0 if the cert changed.
+hy2_acme() {
+  local mode="$1"   # run | renew
+  [[ -s "$CF_TOKEN_FILE" ]] || die "HY2_DOMAIN=${HY2_DOMAIN} needs a Cloudflare token in $CF_TOKEN_FILE (see docs/CDN.md)"
+  command -v lego >/dev/null || { log "Installing lego (Ubuntu package)"; apt-get -y -q install lego >/dev/null; }
+  local before after crt="$ACME_DIR/lego/certificates/${HY2_DOMAIN}.crt"
+  before="$(sha256sum "$crt" 2>/dev/null | cut -d' ' -f1 || true)"
+  local args=(--accept-tos --email "acme@${HY2_DOMAIN#*.}" --dns cloudflare --dns.resolvers 1.1.1.1:53
+              --domains "$HY2_DOMAIN" --key-type ec256 --path "$ACME_DIR/lego")
+  if [[ "$mode" == renew && -s "$crt" ]]; then
+    CF_DNS_API_TOKEN="$(cat "$CF_TOKEN_FILE")" lego "${args[@]}" renew --days 30 >/dev/null 2>"$ACME_DIR/last.log" \
+      || die "certificate renewal failed: $(tail -n 3 "$ACME_DIR/last.log")"
+  elif [[ ! -s "$crt" ]]; then
+    log "Requesting Let's Encrypt certificate for $HY2_DOMAIN (DNS check via Cloudflare, ~1 min)"
+    CF_DNS_API_TOKEN="$(cat "$CF_TOKEN_FILE")" lego "${args[@]}" run >/dev/null 2>"$ACME_DIR/last.log" \
+      || die "certificate request failed (check the Cloudflare token): $(tail -n 3 "$ACME_DIR/last.log")"
+  fi
+  [[ -s "$crt" ]] || die "no certificate for $HY2_DOMAIN"
+  after="$(sha256sum "$crt" | cut -d' ' -f1)"
+  if [[ "$before" != "$after" ]] || ! cmp -s "$crt" /etc/xray/hy2.crt; then
+    install -m 640 -o root -g xray "$crt" /etc/xray/hy2.crt
+    install -m 640 -o root -g xray "$ACME_DIR/lego/certificates/${HY2_DOMAIN}.key" /etc/xray/hy2.key
+    return 0
+  fi
+  return 1
+}
+
+do_hy2_renew() {
+  [[ -n "${HY2_DOMAIN:-}" ]] || return 0
+  if hy2_acme renew; then
+    log "Hysteria2 certificate renewed - restarting xray"
+    systemctl restart xray
+  fi
+}
+
 do_hy2_cert() {
-  # Hysteria2 uses its own self-signed cert; clients skip verification but the traffic is Salamander-obfuscated
+  if [[ -n "${HY2_DOMAIN:-}" ]]; then
+    install -d -m 700 "$ACME_DIR"
+    hy2_acme run || true
+    systemctl enable --now vpn-hy2-renew.timer >/dev/null 2>&1 || true
+    return 0
+  fi
+  # no domain: self-signed cert; clients skip verification but the traffic is Salamander-obfuscated
+  if [[ -s /etc/xray/hy2.crt ]] && ! openssl x509 -in /etc/xray/hy2.crt -noout -issuer | grep -q "CN *= *${HY2_SNI:-www.samsung.com}"; then
+    rm -f /etc/xray/hy2.crt /etc/xray/hy2.key   # switching back from a real certificate
+  fi
   if [[ ! -s /etc/xray/hy2.crt || ! -s /etc/xray/hy2.key ]]; then
     log "Creating Hysteria2 certificate"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
@@ -329,6 +378,7 @@ main() {
     apply)     preflight; do_firewall; do_agent; do_apply ;;
     snapshot)  require_root; do_snapshot ;;
     selftest)  require_root; do_selftest ;;
+    hy2-renew) require_root; do_hy2_renew ;;
     render-nft) render_nft ;;
     *) sed -n '2,16p' "$0"; exit 1 ;;
   esac

@@ -191,6 +191,7 @@ def server_env(st: State, server: str) -> str:
         f"SUB_PORT={SUB_PORT if srv.get('cdn') else 0}",
         f"HY2_PORT={srv['hy2']['port']}",
         f"HY2_SNI={srv['xray']['reality']['sni']}",
+        f"HY2_DOMAIN={srv['hy2'].get('domain') or ''}",
         f"CDN_HOST={srv['cdn']['host'] if srv.get('cdn') else ''}",
         f"REPORT_HOUR_UTC={int(st.config['alerts'].get('daily_report_hour_utc', 6)):02d}",
         "",
@@ -226,7 +227,8 @@ def agent_config(st: State, server: str) -> dict:
                                            "test_url": diag_url(u), "url": subscription_url(st, u["name"])}
                           for u in users} if srv.get("cdn") else {},
         "hy2": {"host": "127.0.0.1", "port": srv["hy2"]["port"], "auth": srv["probe"]["uuid"],
-                "obfs": srv["hy2"]["obfs"], "sni": srv["xray"]["reality"]["sni"], "cert_file": HY2_CERT},
+                "obfs": srv["hy2"]["obfs"], "sni": srv["hy2"].get("domain") or srv["xray"]["reality"]["sni"],
+                "cert_file": HY2_CERT},
         "cdn": ({"host": srv["cdn"]["host"], "port": srv["cdn"]["port"], "path": srv["cdn"]["path"],
                  "uuid": srv["probe"]["uuid"], "cert_file": CDN_CERT} if srv.get("cdn") else None),
         "tokens": {u["diag_token"]: u["name"] for u in users},
@@ -328,10 +330,11 @@ def _local_ips() -> set[str]:
 
 def _hy2_link(user: dict, srv: dict, remark: str, pin: str | None = None) -> str:
     """Hysteria2 (QUIC/UDP) - better on lossy mobile links; self-signed cert, Salamander obfuscation."""
-    q = {"sni": srv["xray"]["reality"]["sni"], "obfs": "salamander", "obfs-password": srv["hy2"]["obfs"]}
+    dom = srv["hy2"].get("domain")
+    q = {"sni": dom or srv["xray"]["reality"]["sni"], "obfs": "salamander", "obfs-password": srv["hy2"]["obfs"]}
     if pin:
         q["pinSHA256"] = pin
-    else:
+    elif not dom:   # real Let's Encrypt certificate -> normal verification, no "insecure" warning
         q["insecure"] = "1"
     return (f"hysteria2://{urllib.parse.quote(user['hy2_auth'], safe='')}@{srv['host']}:{srv['hy2']['port']}/?"
             + urllib.parse.urlencode(q, quote_via=urllib.parse.quote) + "#" + urllib.parse.quote(remark))

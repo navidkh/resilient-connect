@@ -209,6 +209,24 @@ def set_cdn(st: State, name: str, hostname: str | None, port: int = 2053) -> dic
     return srv
 
 
+def set_hy2_domain(st: State, name: str, domain: str | None) -> dict:
+    """Use a real Let's Encrypt certificate for Hysteria2 (removes Hiddify's 'insecure' label)."""
+    srv = st.server(name)
+    if domain:
+        domain = domain.strip().lower().rstrip(".")
+        if not re.match(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$", domain):
+            raise StateError(f"'{domain}' is not a valid hostname")
+        if domain.count(".") < 2:
+            raise StateError("use a sub-name such as h2.example.com (the main domain stays free)")
+        if srv.get("cdn") and srv["cdn"]["host"] == domain:
+            raise StateError("use a different name than the CDN hostname, e.g. h2.<your-domain>")
+        srv["hy2"]["domain"] = domain
+    else:
+        srv["hy2"].pop("domain", None)
+    st.save()
+    return srv
+
+
 def set_device_limit(st: State, name: str, limit: int) -> dict:
     """Max simultaneous devices for a user (0 = unlimited). Counted as distinct client IPs."""
     u = st.user(name)

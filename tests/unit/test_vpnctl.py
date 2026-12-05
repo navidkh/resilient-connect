@@ -613,3 +613,29 @@ def test_beta_pinned_hysteria2_only_for_beta_user(st):
     q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(nav["S1-H2-pin"]).query))
     assert q["pinSHA256"] == "AB:" * 31 + "CD" and "insecure" not in q
     assert "insecure" in dict(urllib.parse.parse_qsl(urllib.parse.urlparse(nav["S1-H2"]).query))
+
+
+def test_hy2_real_certificate_domain(st):
+    ops.add_user(st, "mom")
+    ops.set_cdn(st, "s1", "edge.example.com")
+    with pytest.raises(StateError):
+        ops.set_hy2_domain(st, "s1", "edge.example.com")      # must differ from the CDN name
+    with pytest.raises(StateError):
+        ops.set_hy2_domain(st, "s1", "example.com")           # sub-name only
+    ops.set_hy2_domain(st, "s1", "H2.Example.com")
+    link = dict(render.vless_links(st, "mom"))["S1-H2"]
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(link).query))
+    assert q["sni"] == "h2.example.com" and "insecure" not in q
+    assert urllib.parse.urlparse(link).hostname == st.servers["s1"]["host"]   # connects by IP, no DNS record
+    assert "HY2_DOMAIN=h2.example.com" in render.server_env(st, "s1")
+    assert render.agent_config(st, "s1")["hy2"]["sni"] == "h2.example.com"
+    assert dict(render.vless_links(st, "mom"))["S1-Main"].startswith("vless://")  # others unchanged
+    ops.set_hy2_domain(st, "s1", None)
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(dict(render.vless_links(st, "mom"))["S1-H2"]).query))
+    assert q["insecure"] == "1" and "HY2_DOMAIN=\n" in render.server_env(st, "s1") + "\n"
+
+
+def test_cloudflare_token_never_in_repo_or_state(st):
+    assert "cloudflare.token" not in json.dumps(st.servers)
+    txt = (ROOT / "server" / "install.sh").read_text()
+    assert 'CF_DNS_API_TOKEN="$(cat "$CF_TOKEN_FILE")"' in txt   # read on the server only, never rendered

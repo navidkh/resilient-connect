@@ -1,0 +1,11 @@
+[Unit]
+Description=resilient-connect: daily Hysteria2 certificate renewal check
+
+[Timer]
+# late night in Iran (UTC+3:30) so a restart after a renewal (every ~60 days) does not cut a call
+OnCalendar=*-*-* 00:40:00 UTC
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

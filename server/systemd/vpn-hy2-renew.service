@@ -1,0 +1,8 @@
+[Unit]
+Description=resilient-connect: renew Hysteria2 Let's Encrypt certificate if due
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/vpn-deploy/install.sh hy2-renew

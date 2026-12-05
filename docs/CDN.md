@@ -47,3 +47,23 @@ To switch the route off: `vpnctl server set-cdn s1 off && vpnctl push`.
 - Iran sometimes throttles parts of Cloudflare's address space. If the CDN route is slow from MCI, Hiddify's "clean IP" scanner can help, and we can add a fixed clean Cloudflare IP to the link later.
 - The same hostname also serves the personal subscription links on port **2083** (another Cloudflare HTTPS port), using the same origin certificate. Nothing extra to set up in Cloudflare.
 - Port 2053 is one of Cloudflare's supported HTTPS ports, so no Origin Rules (paid or otherwise) are needed.
+
+## Real certificate for Hysteria2 (removes Hiddify's «ناامن» label)
+
+By default `S1-H2` uses a self-signed certificate, so Hiddify marks it "insecure"; the traffic itself is still
+encrypted and password-protected. With the domain on Cloudflare you can give it a free Let's Encrypt
+certificate instead:
+
+1. Cloudflare → My Profile → API Tokens → Create Token → template **Edit zone DNS** →
+   Zone Resources: *Specific zone* = your domain → Create. Copy the token (free).
+2. On the server, as root (the token is typed, never stored in git or in vpnctl state):
+   ```
+   install -d -m700 /etc/vpn-acme && read -rsp 'Token: ' T && printf '%s' "$T" > /etc/vpn-acme/cloudflare.token && chmod 600 /etc/vpn-acme/cloudflare.token && unset T && echo saved
+   ```
+3. `vpnctl server set-hy2-domain s1 h2.<your-domain>` then `vpnctl push`.
+
+No DNS record is created for `h2.<your-domain>`: Let's Encrypt checks ownership with a temporary TXT
+record, and phones still connect by IP. So the name is not publicly linked to the server's address (it does
+appear in public certificate-transparency logs, but without the IP). A daily timer renews the certificate
+30 days before expiry and restarts Xray only when it actually changed (at night, Iran time).
+Undo: `vpnctl server set-hy2-domain s1 off`.
