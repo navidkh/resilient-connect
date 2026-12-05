@@ -548,7 +548,7 @@ def is_browser(ua: str, accept: str) -> bool:
 
 def landing_page(sub_url: str, test_url: str) -> str:
     q = urllib.parse.quote(sub_url, safe=":/")
-    add = f"hiddify://import/{q}#{urllib.parse.quote('خانواده')}"
+    add = f"hiddify://import/{q}#Family"   # ASCII: Hiddify shows a percent-encoded Persian name as-is
     e = html.escape
     return f"""<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><meta name=robots content=noindex>
@@ -620,10 +620,9 @@ class SubHandler(BaseHTTPRequestHandler):
             return self._send(200, page.encode(), "text/html; charset=utf-8", extra={
                 "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:",
                 "Referrer-Policy": "no-referrer"})
-        title = base64.b64encode("خانواده".encode()).decode()
         return self._send(200, entry["content"].encode(), extra={
             "profile-update-interval": str(self.UPDATE_HOURS),
-            "profile-title": f"base64:{title}",
+            "profile-title": "Family",
             "Content-Disposition": 'attachment; filename="family"',
         })
 
