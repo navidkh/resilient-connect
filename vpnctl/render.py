@@ -271,6 +271,9 @@ def vless_links(st: State, user_name: str) -> list[tuple[str, str]]:
         if pin:  # experiment: certificate pinning instead of "insecure" (removes Hiddify's warning if supported)
             r = f"S{srv['index']}-H2-pin"
             out.append((r, _hy2_link(u, srv, r, pin=pin)))
+            for i, p in enumerate(hy2_spki_pins(), start=2):  # public-key hash variants
+                r = f"S{srv['index']}-H2-pin{i}"
+                out.append((r, _hy2_link(u, srv, r, pin=p)))
     for srv in sorted(st.servers.values(), key=lambda s: s["index"]):
         if srv.get("cdn"):
             out.append((f"S{srv['index']}-CDN", _cdn_link(u, srv, f"S{srv['index']}-CDN")))
@@ -295,6 +298,23 @@ def hy2_cert_pin(srv: dict) -> str | None:
     der = base64.b64decode("".join(l for l in pem.splitlines() if l and not l.startswith("-----")))
     h = hashlib.sha256(der).hexdigest().upper()
     return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+
+
+def hy2_spki_pins() -> list[str]:
+    """SHA-256 of the cert's public key (SPKI): [base64, AA:BB hex]. Empty if the cert is not on this host."""
+    import base64
+    import hashlib
+    import subprocess
+    try:
+        pub = subprocess.run(["openssl", "x509", "-in", HY2_CERT, "-pubkey", "-noout"],
+                             capture_output=True, check=True, timeout=5).stdout
+        der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=pub,
+                             capture_output=True, check=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    d = hashlib.sha256(der).digest()
+    h = d.hex().upper()
+    return [base64.b64encode(d).decode(), ":".join(h[i:i + 2] for i in range(0, len(h), 2))]
 
 
 def _local_ips() -> set[str]:
