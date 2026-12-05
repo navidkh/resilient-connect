@@ -260,22 +260,41 @@ do_cdn_cert() {
 ACME_DIR=/etc/vpn-acme
 CF_TOKEN_FILE="$ACME_DIR/cloudflare.token"
 
+# Official lego build (Ubuntu's package is built without the Cloudflare provider), pinned + checksum-verified.
+LEGO_VERSION="${LEGO_VERSION:-4.33.0}"
+LEGO_BIN=/usr/local/bin/lego-vpn
+install_lego() {
+  if [[ -x "$LEGO_BIN" ]] && "$LEGO_BIN" --version 2>/dev/null | grep -q "$LEGO_VERSION"; then return 0; fi
+  log "Installing lego v${LEGO_VERSION} (official release, checksum-verified)"
+  local tmp tgz sums want got base="https://github.com/go-acme/lego/releases/download/v${LEGO_VERSION}"
+  tmp="$(mktemp -d)"
+  tgz="lego_v${LEGO_VERSION}_linux_amd64.tar.gz"; sums="lego_${LEGO_VERSION}_checksums.txt"
+  curl -fsSL --retry 3 -o "$tmp/$tgz" "$base/$tgz" || die "cannot download $base/$tgz"
+  curl -fsSL --retry 3 -o "$tmp/$sums" "$base/$sums" || die "cannot download $base/$sums"
+  want="$(awk -v f="$tgz" '$2==f{print $1}' "$tmp/$sums")"
+  got="$(sha256sum "$tmp/$tgz" | cut -d' ' -f1)"
+  [[ -n "$want" && "$want" == "$got" ]] || die "lego checksum mismatch"
+  tar -xzf "$tmp/$tgz" -C "$tmp" lego
+  install -m 755 "$tmp/lego" "$LEGO_BIN"
+  rm -rf "$tmp"
+}
+
 # Real certificate for Hysteria2 via Let's Encrypt DNS-01 through Cloudflare. The name never needs
 # an A record, so the CDN domain is not linked to this server's IP. Returns 0 if the cert changed.
 hy2_acme() {
   local mode="$1"   # run | renew
   [[ -s "$CF_TOKEN_FILE" ]] || die "HY2_DOMAIN=${HY2_DOMAIN} needs a Cloudflare token in $CF_TOKEN_FILE (see docs/CDN.md)"
-  command -v lego >/dev/null || { log "Installing lego (Ubuntu package)"; apt-get -y -q install lego >/dev/null; }
+  install_lego
   local before after crt="$ACME_DIR/lego/certificates/${HY2_DOMAIN}.crt"
   before="$(sha256sum "$crt" 2>/dev/null | cut -d' ' -f1 || true)"
   local args=(--accept-tos --email "acme@${HY2_DOMAIN#*.}" --dns cloudflare --dns.resolvers 1.1.1.1:53
               --domains "$HY2_DOMAIN" --key-type ec256 --path "$ACME_DIR/lego")
   if [[ "$mode" == renew && -s "$crt" ]]; then
-    CF_DNS_API_TOKEN="$(cat "$CF_TOKEN_FILE")" lego "${args[@]}" renew --days 30 >/dev/null 2>"$ACME_DIR/last.log" \
+    CF_DNS_API_TOKEN="$(cat "$CF_TOKEN_FILE")" "$LEGO_BIN" "${args[@]}" renew --days 30 >/dev/null 2>"$ACME_DIR/last.log" \
       || die "certificate renewal failed: $(tail -n 3 "$ACME_DIR/last.log")"
   elif [[ ! -s "$crt" ]]; then
     log "Requesting Let's Encrypt certificate for $HY2_DOMAIN (DNS check via Cloudflare, ~1 min)"
-    CF_DNS_API_TOKEN="$(cat "$CF_TOKEN_FILE")" lego "${args[@]}" run >/dev/null 2>"$ACME_DIR/last.log" \
+    CF_DNS_API_TOKEN="$(cat "$CF_TOKEN_FILE")" "$LEGO_BIN" "${args[@]}" run >/dev/null 2>"$ACME_DIR/last.log" \
       || die "certificate request failed (check the Cloudflare token): $(tail -n 3 "$ACME_DIR/last.log")"
   fi
   [[ -s "$crt" ]] || die "no certificate for $HY2_DOMAIN"
