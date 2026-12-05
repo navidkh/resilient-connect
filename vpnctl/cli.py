@@ -143,6 +143,13 @@ def cmd_user(args):
         ops.set_device_limit(st, args.name, args.devices)
         _push(st, args)
         print(f"{args.name}: " + (f"at most {args.devices} device(s) at the same time" if args.devices else "unlimited devices"))
+    elif args.action == "beta":
+        u = st.user(args.name)
+        u["beta"] = args.state == "on"
+        st.save()
+        _push(st, args)
+        print(f"{args.name}: test configs {'on' if u['beta'] else 'off'}"
+              + (" (Hiddify: tap the refresh button on the profile)" if u["beta"] else ""))
     elif args.action == "list":
         for u in sorted(st.users.values(), key=lambda u: u["created"]):
             lim = u.get("max_devices") or 0
@@ -306,6 +313,10 @@ def build_parser() -> argparse.ArgumentParser:
     ul.add_argument("name")
     ul.add_argument("devices", type=int)
     ul.add_argument("--no-push", action="store_true")
+    ub = usub.add_parser("beta", help="extra experimental configs for this person only (e.g. your own phone)")
+    ub.add_argument("name")
+    ub.add_argument("state", choices=["on", "off"])
+    ub.add_argument("--no-push", action="store_true")
     usub.add_parser("list")
     u.set_defaults(fn=cmd_user)
 

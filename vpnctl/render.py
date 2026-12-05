@@ -4,6 +4,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import urllib.parse
+from pathlib import Path
 
 from .state import DIAG_IP, State
 
@@ -266,6 +267,10 @@ def vless_links(st: State, user_name: str) -> list[tuple[str, str]]:
         out.append((f"S{srv['index']}-Main", _vless_link(u, srv, "tcp", f"S{srv['index']}-Main")))
     for srv in sorted(st.servers.values(), key=lambda s: s["index"]):
         out.append((f"S{srv['index']}-H2", _hy2_link(u, srv, f"S{srv['index']}-H2")))
+        pin = hy2_cert_pin(srv) if u.get("beta") else None
+        if pin:  # experiment: certificate pinning instead of "insecure" (removes Hiddify's warning if supported)
+            r = f"S{srv['index']}-H2-pin"
+            out.append((r, _hy2_link(u, srv, r, pin=pin)))
     for srv in sorted(st.servers.values(), key=lambda s: s["index"]):
         if srv.get("cdn"):
             out.append((f"S{srv['index']}-CDN", _cdn_link(u, srv, f"S{srv['index']}-CDN")))
@@ -274,10 +279,40 @@ def vless_links(st: State, user_name: str) -> list[tuple[str, str]]:
     return out
 
 
-def _hy2_link(user: dict, srv: dict, remark: str) -> str:
+def hy2_cert_pin(srv: dict) -> str | None:
+    """SHA-256 fingerprint (AA:BB:..) of the server's Hysteria2 cert. Known only when vpnctl runs on that
+    server (the cert is created there) or after `server` state recorded it."""
+    if srv.get("hy2", {}).get("pin"):
+        return srv["hy2"]["pin"]
+    import base64
+    import hashlib
+    try:
+        pem = Path(HY2_CERT).read_text()
+    except OSError:
+        return None
+    if srv["host"] not in _local_ips():
+        return None
+    der = base64.b64decode("".join(l for l in pem.splitlines() if l and not l.startswith("-----")))
+    h = hashlib.sha256(der).hexdigest().upper()
+    return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+
+
+def _local_ips() -> set[str]:
+    import subprocess
+    try:
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return set(out.split())
+
+
+def _hy2_link(user: dict, srv: dict, remark: str, pin: str | None = None) -> str:
     """Hysteria2 (QUIC/UDP) - better on lossy mobile links; self-signed cert, Salamander obfuscation."""
-    q = {"sni": srv["xray"]["reality"]["sni"], "insecure": "1", "obfs": "salamander",
-         "obfs-password": srv["hy2"]["obfs"]}
+    q = {"sni": srv["xray"]["reality"]["sni"], "obfs": "salamander", "obfs-password": srv["hy2"]["obfs"]}
+    if pin:
+        q["pinSHA256"] = pin
+    else:
+        q["insecure"] = "1"
     return (f"hysteria2://{urllib.parse.quote(user['hy2_auth'], safe='')}@{srv['host']}:{srv['hy2']['port']}/?"
             + urllib.parse.urlencode(q, quote_via=urllib.parse.quote) + "#" + urllib.parse.quote(remark))
 

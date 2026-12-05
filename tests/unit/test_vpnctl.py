@@ -601,3 +601,15 @@ def test_ui_offers_one_link_when_cdn_set(st):
     page = webui.view_user(st, "mom")
     assert "Their personal link" in page and render.subscription_url(st, "mom") in page
     assert "Older way" in page
+
+
+def test_beta_pinned_hysteria2_only_for_beta_user(st):
+    ops.add_user(st, "mom")
+    ops.add_user(st, "navid")
+    st.servers["s1"]["hy2"]["pin"] = "AB:" * 31 + "CD"
+    st.user("navid")["beta"] = True
+    nav = dict(render.vless_links(st, "navid"))
+    assert "S1-H2-pin" in nav and "S1-H2-pin" not in dict(render.vless_links(st, "mom"))
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(nav["S1-H2-pin"]).query))
+    assert q["pinSHA256"] == "AB:" * 31 + "CD" and "insecure" not in q
+    assert "insecure" in dict(urllib.parse.parse_qsl(urllib.parse.urlparse(nav["S1-H2"]).query))
