@@ -6,6 +6,8 @@ define SSH_PORT = @SSH_PORT@
 define XRAY_PORT = @XRAY_PORT@
 define AWG_PORT = @AWG_PORT@
 define CDN_PORT = @CDN_PORT@
+define SUB_PORT = @SUB_PORT@
+define HY2_PORT = @HY2_PORT@
 define AWG_SUBNET = @AWG_SUBNET@
 define AWG_SERVER_IP = @AWG_SERVER_IP@
 define AWG_DIAG_PORT = @AWG_DIAG_PORT@
@@ -43,6 +45,9 @@ table inet vpnfw {
     tcp dport $XRAY_PORT accept
     udp dport $AWG_PORT accept
     tcp dport $CDN_PORT ip saddr @cdn_sources accept
+    tcp dport $SUB_PORT ip saddr @cdn_sources accept
+    # Hysteria2 (QUIC) for lossy mobile links / video calls
+    udp dport $HY2_PORT accept
     # optional Tailscale admin access (admin UI via `tailscale serve`); harmless if Tailscale is absent
     udp dport 41641 accept
     iifname "tailscale0" tcp dport 8443 accept

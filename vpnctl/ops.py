@@ -56,6 +56,7 @@ def add_server(st: State, name: str, host: str, *, provider: str = "", location:
             **keys.wg_keypair(),
             "params": keys.awg_obfuscation_params(),
         },
+        "hy2": {"port": 443, "obfs": keys.token(16)},
         # internal synthetic user for health probes; never handed to a person
         "probe": {"uuid": keys.new_uuid()},
     }
@@ -96,6 +97,7 @@ def rotate_server_keys(st: State, name: str) -> dict:
     srv["awg"].update(keys.wg_keypair())
     srv["awg"]["params"] = keys.awg_obfuscation_params()
     srv["probe"]["uuid"] = keys.new_uuid()
+    srv["hy2"]["obfs"] = keys.token(16)
     srv["rotated"] = now()
     st.save()
     return srv
@@ -140,6 +142,8 @@ def add_user(st: State, name: str, note: str = "") -> dict:
         "note": note[:80],   # free text for the admin; do not store personal data
         "uuid": keys.new_uuid(),
         "diag_token": keys.token(),
+        "hy2_auth": keys.token(18),
+        "sub_token": keys.token(18),
         "awg": {},
     }
     st.users[name] = u
@@ -166,6 +170,8 @@ def rotate_user(st: State, name: str) -> dict:
         raise StateError("Only active users can be rotated")
     u["uuid"] = keys.new_uuid()
     u["diag_token"] = keys.token()
+    u["hy2_auth"] = keys.token(18)
+    u["sub_token"] = keys.token(18)   # the old subscription link stops working too
     old_ips = {s: a["ip"] for s, a in u.get("awg", {}).items()}
     u["awg"] = {}
     for srv in st.servers.values():
@@ -195,6 +201,8 @@ def set_cdn(st: State, name: str, hostname: str | None, port: int = 2053) -> dic
             raise StateError(f"Cloudflare only proxies HTTPS on ports {sorted(CLOUDFLARE_HTTPS_PORTS)}")
         if port in (443, srv["xray"]["port"]):
             raise StateError("port 443 is used by REALITY; use e.g. 2053")
+        if port == 2083:
+            raise StateError("port 2083 is used for subscription links; use e.g. 2053")
         old = srv.get("cdn") or {}
         srv["cdn"] = {"host": hostname, "port": int(port), "path": old.get("path") or keys.xhttp_path()}
     st.save()

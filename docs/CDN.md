@@ -45,4 +45,5 @@ To switch the route off: `vpnctl server set-cdn s1 off && vpnctl push`.
 
 - Speeds through the CDN are usually somewhat lower than the direct route, and Hiddify prefers the faster direct configs while they work.
 - Iran sometimes throttles parts of Cloudflare's address space. If the CDN route is slow from MCI, Hiddify's "clean IP" scanner can help, and we can add a fixed clean Cloudflare IP to the link later.
+- The same hostname also serves the personal subscription links on port **2083** (another Cloudflare HTTPS port), using the same origin certificate. Nothing extra to set up in Cloudflare.
 - Port 2053 is one of Cloudflare's supported HTTPS ports, so no Origin Rules (paid or otherwise) are needed.

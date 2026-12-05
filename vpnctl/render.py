@@ -11,6 +11,10 @@ XHTTP_SOCKET = "/run/xray/xhttp.sock"
 DIAG_PORTS = {"reality-tcp": 8088, "reality-xhttp": 8089}
 AWG_DIAG_PORT = 8090
 CDN_DIAG_PORT = 8091
+HY2_DIAG_PORT = 8092
+HY2_CERT = "/etc/xray/hy2.crt"
+HY2_KEY = "/etc/xray/hy2.key"
+SUB_PORT = 2083          # Cloudflare-proxied HTTPS port for subscription links
 CDN_CERT = "/etc/xray/cdn.crt"
 CDN_KEY = "/etc/xray/cdn.key"
 PROBE_EMAIL = "probe"
@@ -24,7 +28,8 @@ PRIVATE_NETS = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.
 # ======================================================================= server side
 def xray_server_config(st: State, server: str, *, loglevel: str = "none",
                        extra_freedom_allow: list[str] | None = None,
-                       cdn_cert: str = CDN_CERT, cdn_key: str = CDN_KEY) -> dict:
+                       cdn_cert: str = CDN_CERT, cdn_key: str = CDN_KEY,
+                       hy2_cert: str = HY2_CERT, hy2_key: str = HY2_KEY) -> dict:
     srv = st.server(server)
     rx = srv["xray"]["reality"]
     users = st.active_users()
@@ -92,6 +97,24 @@ def xray_server_config(st: State, server: str, *, loglevel: str = "none",
                 },
                 "sniffing": sniff,
             }] if srv.get("cdn") else []),
+            {
+                "tag": "hy2",
+                "listen": "0.0.0.0",
+                "port": srv["hy2"]["port"],
+                "protocol": "hysteria",
+                "settings": {"version": 2, "clients":
+                             [{"auth": u["hy2_auth"], "email": u["name"]} for u in users]
+                             + [{"auth": srv["probe"]["uuid"], "email": PROBE_EMAIL}]},
+                "streamSettings": {
+                    "network": "hysteria",
+                    "security": "tls",
+                    "tlsSettings": {"alpn": ["h3"],
+                                    "certificates": [{"certificateFile": hy2_cert, "keyFile": hy2_key}]},
+                    "hysteriaSettings": {"version": 2},
+                    "finalmask": {"udp": [{"type": "salamander", "settings": {"password": srv["hy2"]["obfs"]}}]},
+                },
+                "sniffing": sniff,
+            },
             {"tag": "api", "listen": "127.0.0.1", "port": 10085, "protocol": "dokodemo-door",
              "settings": {"address": "127.0.0.1"}},
         ],
@@ -101,7 +124,7 @@ def xray_server_config(st: State, server: str, *, loglevel: str = "none",
             *[
                 {"tag": f"diag-{tag}", "protocol": "freedom",
                  "settings": {"redirect": f"127.0.0.1:{port}", "finalRules": [{"action": "allow"}]}}
-                for tag, port in {**DIAG_PORTS, "cdn-xhttp": CDN_DIAG_PORT}.items()
+                for tag, port in {**DIAG_PORTS, "cdn-xhttp": CDN_DIAG_PORT, "hy2": HY2_DIAG_PORT}.items()
             ],
         ],
         "routing": {
@@ -111,6 +134,7 @@ def xray_server_config(st: State, server: str, *, loglevel: str = "none",
                 {"inboundTag": ["reality-tcp"], "ip": [DIAG_IP], "outboundTag": "diag-reality-tcp"},
                 {"inboundTag": ["reality-xhttp"], "ip": [DIAG_IP], "outboundTag": "diag-reality-xhttp"},
                 {"inboundTag": ["cdn-xhttp"], "ip": [DIAG_IP], "outboundTag": "diag-cdn-xhttp"},
+                {"inboundTag": ["hy2"], "ip": [DIAG_IP], "outboundTag": "diag-hy2"},
                 # the internal probe identity may only reach the diagnostic endpoint
                 {"user": [PROBE_EMAIL], "outboundTag": "block"},
                 # never let tunnel users reach the server's own management ports
@@ -163,6 +187,9 @@ def server_env(st: State, server: str) -> str:
         f"REBOOT_TIME_UTC={srv['reboot_time_utc']}",
         f"SERVER_NAME={srv['name']}",
         f"CDN_PORT={srv['cdn']['port'] if srv.get('cdn') else 0}",
+        f"SUB_PORT={SUB_PORT if srv.get('cdn') else 0}",
+        f"HY2_PORT={srv['hy2']['port']}",
+        f"HY2_SNI={srv['xray']['reality']['sni']}",
         f"CDN_HOST={srv['cdn']['host'] if srv.get('cdn') else ''}",
         f"REPORT_HOUR_UTC={int(st.config['alerts'].get('daily_report_hour_utc', 6)):02d}",
         "",
@@ -190,7 +217,15 @@ def agent_config(st: State, server: str) -> dict:
             {"host": "127.0.0.1", "port": DIAG_PORTS["reality-xhttp"], "transport": "reality-xhttp"},
             {"host": str(net.network_address + 1), "port": AWG_DIAG_PORT, "transport": "awg"},
             *([{"host": "127.0.0.1", "port": CDN_DIAG_PORT, "transport": "cdn-xhttp"}] if srv.get("cdn") else []),
+            {"host": "127.0.0.1", "port": HY2_DIAG_PORT, "transport": "hysteria2"},
+            *([{"host": "0.0.0.0", "port": SUB_PORT, "transport": "sub", "tls_cert": CDN_CERT, "tls_key": CDN_KEY}]
+              if srv.get("cdn") else []),
         ],
+        "subscriptions": {u["sub_token"]: {"user": u["name"], "content": subscription_content(st, u["name"]),
+                                           "test_url": diag_url(u), "url": subscription_url(st, u["name"])}
+                          for u in users} if srv.get("cdn") else {},
+        "hy2": {"host": "127.0.0.1", "port": srv["hy2"]["port"], "auth": srv["probe"]["uuid"],
+                "obfs": srv["hy2"]["obfs"], "sni": srv["xray"]["reality"]["sni"], "cert_file": HY2_CERT},
         "cdn": ({"host": srv["cdn"]["host"], "port": srv["cdn"]["port"], "path": srv["cdn"]["path"],
                  "uuid": srv["probe"]["uuid"], "cert_file": CDN_CERT} if srv.get("cdn") else None),
         "tokens": {u["diag_token"]: u["name"] for u in users},
@@ -230,11 +265,35 @@ def vless_links(st: State, user_name: str) -> list[tuple[str, str]]:
     for srv in sorted(st.servers.values(), key=lambda s: s["index"]):
         out.append((f"S{srv['index']}-Main", _vless_link(u, srv, "tcp", f"S{srv['index']}-Main")))
     for srv in sorted(st.servers.values(), key=lambda s: s["index"]):
+        out.append((f"S{srv['index']}-H2", _hy2_link(u, srv, f"S{srv['index']}-H2")))
+    for srv in sorted(st.servers.values(), key=lambda s: s["index"]):
         if srv.get("cdn"):
             out.append((f"S{srv['index']}-CDN", _cdn_link(u, srv, f"S{srv['index']}-CDN")))
     for srv in sorted(st.servers.values(), key=lambda s: s["index"]):
         out.append((f"S{srv['index']}-Backup", _vless_link(u, srv, "xhttp", f"S{srv['index']}-Backup")))
     return out
+
+
+def _hy2_link(user: dict, srv: dict, remark: str) -> str:
+    """Hysteria2 (QUIC/UDP) - better on lossy mobile links; self-signed cert, Salamander obfuscation."""
+    q = {"sni": srv["xray"]["reality"]["sni"], "insecure": "1", "obfs": "salamander",
+         "obfs-password": srv["hy2"]["obfs"]}
+    return (f"hysteria2://{urllib.parse.quote(user['hy2_auth'], safe='')}@{srv['host']}:{srv['hy2']['port']}/?"
+            + urllib.parse.urlencode(q, quote_via=urllib.parse.quote) + "#" + urllib.parse.quote(remark))
+
+
+def subscription_content(st: State, user_name: str) -> str:
+    import base64
+    return base64.b64encode(("\n".join(l for _, l in vless_links(st, user_name)) + "\n").encode()).decode()
+
+
+def subscription_url(st: State, user_name: str) -> str | None:
+    """Auto-updating link (through Cloudflare). None until a CDN hostname is configured."""
+    u = st.user(user_name)
+    srv = next((s for s in sorted(st.servers.values(), key=lambda s: s["index"]) if s.get("cdn")), None)
+    if not srv:
+        return None
+    return f"https://{srv['cdn']['host']}:{SUB_PORT}/s/{u['sub_token']}"
 
 
 def _cdn_link(user: dict, srv: dict, remark: str) -> str:

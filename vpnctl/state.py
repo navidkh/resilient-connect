@@ -108,7 +108,24 @@ class State:
         _merge_defaults(st.config, DEFAULT_CONFIG)  # new settings appear in older state files
         st.servers = json.loads((root / "servers.json").read_text()) if (root / "servers.json").exists() else {}
         st.users = json.loads((root / "users.json").read_text()) if (root / "users.json").exists() else {}
+        if st._migrate():
+            st.save()
         return st
+
+    def _migrate(self) -> bool:
+        """Add secrets introduced by newer versions (Hysteria2, subscription links)."""
+        from . import keys
+        changed = False
+        for srv in self.servers.values():
+            if "hy2" not in srv:
+                srv["hy2"] = {"port": 443, "obfs": keys.token(16)}
+                changed = True
+        for u in self.users.values():
+            for k in ("hy2_auth", "sub_token"):
+                if k not in u:
+                    u[k] = keys.token(18)
+                    changed = True
+        return changed
 
     @classmethod
     def init(cls, root: Path | None = None) -> "State":

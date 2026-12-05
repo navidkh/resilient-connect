@@ -10,6 +10,7 @@ work, state = Path(sys.argv[1]), Path(sys.argv[2])
 import os
 PORTS = {"mom": (21080, 21081), "dad": (21082, 21083)}
 CDN_PORTS = {"mom": 21084, "dad": 21085}
+HY_PORTS = {"mom": 21087, "dad": 21088}
 
 
 def parse(link):
@@ -65,4 +66,16 @@ for user, (sb_port, xh_port) in PORTS.items():
                                                             "alpn": q["alpn"].split(","),
                                                             "pinnedPeerCertSha256": os.environ["CDN_PIN"]}}}]}
     (work / f"cdn-{user}.json").write_text(json.dumps(cx, indent=1))
+
+    # Hysteria2 link -> sing-box (Hiddify's core) hysteria2 outbound, exactly as Hiddify maps it
+    hy = next(l for l in lines if l.endswith("#S1-H2"))
+    p, q = parse(hy)
+    hc = {"log": {"level": "warn"},
+          "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": HY_PORTS[user]}],
+          "outbounds": [{"type": "hysteria2", "server": p.hostname, "server_port": p.port,
+                         "password": urllib.parse.unquote(p.username),
+                         "obfs": {"type": q["obfs"], "password": q["obfs-password"]},
+                         "tls": {"enabled": True, "server_name": q["sni"], "insecure": q["insecure"] == "1",
+                                 "alpn": ["h3"]}}]}
+    (work / f"hy-{user}.json").write_text(json.dumps(hc, indent=1))
 print("client configs written")

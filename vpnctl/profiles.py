@@ -75,6 +75,18 @@ def message_android_fa() -> str:
 """
 
 
+def message_sub_fa() -> str:
+    return """سلام 🌷
+لینک زیر را باز کنید (پیام بعدی).
+یک صفحه باز می‌شود. فقط دکمه‌ها را به ترتیب بزنید:
+۱) «افزودن به Hiddify»
+۲) در Hiddify دکمه بزرگ وسط، بعد «Allow»
+۳) «تست اتصال»
+
+این لینک را نگه دارید. هر وقت خواستید تست کنید، دوباره بازش کنید.
+"""
+
+
 def message_test_fa(url: str) -> str:
     return f"""لینک تست (فقط وقتی Hiddify وصل است بزنید):
 {url}
@@ -97,6 +109,9 @@ def build(st: State, user_name: str) -> Path:
     (d / "1-instructions-android-fa.txt").write_text(message_android_fa(), encoding="utf-8")
     (d / "2-config-import.txt").write_text(import_text)
     (d / "3-test-link-fa.txt").write_text(message_test_fa(render.diag_url(u)), encoding="utf-8")
+    sub = render.subscription_url(st, user_name)
+    if sub:
+        (d / "0-one-link-fa.txt").write_text(message_sub_fa() + "\n" + sub + "\n", encoding="utf-8")
     awg_files = []
     for srv in sorted(st.servers.values(), key=lambda s: s["index"]):
         conf = render.awg_client_conf(st, user_name, srv["name"])

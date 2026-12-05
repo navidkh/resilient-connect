@@ -209,6 +209,7 @@ render_nft() {
   fi
   sed -e "s|@SSH_PORT@|${SSH_PORT}|g" -e "s|@XRAY_PORT@|${XRAY_PORT}|g" -e "s|@AWG_PORT@|${AWG_PORT}|g" \
       -e "s|@CDN_PORT@|${CDN_PORT:-0}|g" -e "s|@CDN_SET_ELEMENTS@|${elements}|g" \
+      -e "s|@SUB_PORT@|${SUB_PORT:-0}|g" -e "s|@HY2_PORT@|${HY2_PORT:-443}|g" \
       -e "s|@AWG_SUBNET@|${AWG_SUBNET}|g" -e "s|@AWG_SERVER_IP@|${AWG_SERVER_IP}|g" \
       -e "s|@AWG_DIAG_PORT@|${AWG_DIAG_PORT}|g" -e "s|@DIAG_IP@|${DIAG_IP}|g" -e "s|@WAN_IF@|${wan}|g" \
       "$HERE/lib/nftables.conf.tmpl"
@@ -255,9 +256,21 @@ do_cdn_cert() {
   chmod 640 /etc/xray/cdn.key /etc/xray/cdn.crt
 }
 
+do_hy2_cert() {
+  # Hysteria2 uses its own self-signed cert; clients skip verification but the traffic is Salamander-obfuscated
+  if [[ ! -s /etc/xray/hy2.crt || ! -s /etc/xray/hy2.key ]]; then
+    log "Creating Hysteria2 certificate"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+      -subj "/CN=${HY2_SNI:-www.samsung.com}" -keyout /etc/xray/hy2.key -out /etc/xray/hy2.crt 2>/dev/null
+  fi
+  chown root:xray /etc/xray/hy2.key /etc/xray/hy2.crt
+  chmod 640 /etc/xray/hy2.key /etc/xray/hy2.crt
+}
+
 do_apply() {
   log "Applying generated configuration"
   do_cdn_cert
+  do_hy2_cert
   install -m 640 -o root -g xray "$GEN/xray.json" /etc/xray/config.next.json
   local xout
   if ! xout="$(/usr/local/bin/xray run -test -c /etc/xray/config.next.json 2>&1)"; then

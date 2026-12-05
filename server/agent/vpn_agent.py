@@ -538,12 +538,105 @@ def limiter_loop() -> None:
         time.sleep(LIMIT_INTERVAL)
 
 
+_APP_UA = re.compile(r"hiddify|sing-?box|clash|v2ray|streisand|shadowrocket|nekobox|foxray|karing", re.I)
+
+
+def is_browser(ua: str, accept: str) -> bool:
+    """Phones' VPN apps get the raw list; a person opening the link in Safari/Chrome gets the button page."""
+    return not _APP_UA.search(ua) and "text/html" in accept
+
+
+def landing_page(sub_url: str, test_url: str) -> str:
+    q = urllib.parse.quote(sub_url, safe=":/")
+    add = f"hiddify://import/{q}#{urllib.parse.quote('خانواده')}"
+    e = html.escape
+    return f"""<!doctype html><html lang=fa dir=rtl><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><meta name=robots content=noindex>
+<title>اتصال</title><style>
+body{{margin:0;font:18px/1.7 -apple-system,system-ui,Tahoma,sans-serif;background:#f2f6f8;color:#14304a}}
+main{{max-width:460px;margin:0 auto;padding:28px 20px}}
+h1{{font-size:24px;margin:0 0 6px}}
+.card{{background:#fff;border-radius:18px;padding:18px 18px 20px;margin:16px 0;box-shadow:0 1px 0 #d9e3ea}}
+.n{{display:inline-grid;place-items:center;width:30px;height:30px;border-radius:50%;background:#1f4e79;color:#fff;font-weight:700;margin-left:8px}}
+a.b{{display:block;text-align:center;text-decoration:none;font-weight:700;font-size:20px;border-radius:14px;padding:16px;margin-top:12px}}
+.p{{background:#1f4e79;color:#fff}} .t{{background:#1aa39a;color:#fff}}
+small{{color:#5b7083}}
+</style></head><body><main>
+<h1>سلام 🌷</h1><p>فقط دکمه‌ها را به ترتیب بزنید.</p>
+<div class=card><span class=n>۱</span><b>اگر Hiddify ندارید</b>
+<p><small>از App Store یا Google Play برنامه «Hiddify» را نصب کنید، بعد به همین صفحه برگردید.</small></p></div>
+<div class=card><span class=n>۲</span><b>افزودن به Hiddify</b>
+<a class="b p" href="{e(add)}">افزودن به Hiddify</a>
+<p><small>Hiddify باز می‌شود. اگر پرسید، «تأیید» یا «Add» را بزنید. بعد دکمه بزرگ وسط را بزنید و «Allow» را بزنید.</small></p></div>
+<div class=card><span class=n>۳</span><b>تست</b>
+<a class="b t" href="{e(test_url)}">تست اتصال</a>
+<p><small>وقتی Hiddify وصل است این دکمه را بزنید و ۱ دقیقه صبر کنید. نتیجه خودکار برای ما می‌آید.</small></p></div>
+<p><small>هر وقت خواستید دوباره تست کنید، همین لینک را باز کنید و «تست اتصال» را بزنید. تنظیمات خودکار به‌روز می‌شوند؛ کار دیگری لازم نیست.</small></p>
+</main></body></html>"""
+
+
+class SubHandler(BaseHTTPRequestHandler):
+    """Subscription link: https://<cdn-host>:2083/s/<token> -> base64 list of this person's configs.
+    Hiddify re-fetches it on its own, so new protocols/servers reach phones without re-importing.
+    Only reachable through Cloudflare (firewall). Nothing is logged."""
+    server_version = "nginx"
+    sys_version = ""
+    UPDATE_HOURS = 6
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body: bytes, ctype="text/plain; charset=utf-8", extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        import base64
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/healthz" and self.client_address[0] == "127.0.0.1":
+            return self._send(200, b"ok sub\n")
+        m = re.match(r"^/s/([A-Za-z0-9_\-]{16,64})$", path)
+        peer = self.headers.get("CF-Connecting-IP") or self.client_address[0]
+        if not m or not rate_ok(f"sub:{peer}", 30, 600):
+            return self._send(404, b"not found")
+        entry = LIVE.get().get("subscriptions", {}).get(m.group(1))
+        if not entry:
+            return self._send(404, b"not found")
+        ua = self.headers.get("User-Agent", "")
+        if is_browser(ua, self.headers.get("Accept", "")):
+            page = landing_page(entry.get("url") or f"https://{self.headers.get('Host', '')}{path}",
+                                entry.get("test_url", ""))
+            return self._send(200, page.encode(), "text/html; charset=utf-8", extra={
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+                "Referrer-Policy": "no-referrer"})
+        title = base64.b64encode("خانواده".encode()).decode()
+        return self._send(200, entry["content"].encode(), extra={
+            "profile-update-interval": str(self.UPDATE_HOURS),
+            "profile-title": f"base64:{title}",
+            "Content-Disposition": 'attachment; filename="family"',
+        })
+
+
 def serve(cfg: dict) -> None:
     servers = []
     LIVE.get()
     threading.Thread(target=limiter_loop, daemon=True).start()
     for lst in cfg["listeners"]:
-        handler = type(f"H_{lst['transport']}", (DiagHandler,), {"transport": lst["transport"]})
+        if lst["transport"] == "sub":
+            handler = SubHandler
+        else:
+            handler = type(f"H_{lst['transport']}", (DiagHandler,), {"transport": lst["transport"]})
         for attempt in range(30):  # the AWG address may appear a little after boot
             try:
                 httpd = ThreadingHTTPServer((lst["host"], lst["port"]), handler)
@@ -554,6 +647,17 @@ def serve(cfg: dict) -> None:
         else:
             print(f"giving up on listener {lst}", file=sys.stderr)
             continue
+        if lst.get("tls_cert"):
+            import ssl
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            try:
+                ctx.load_cert_chain(lst["tls_cert"], lst["tls_key"])
+            except OSError as e:
+                print(f"no certificate for {lst['transport']}: {e}", file=sys.stderr)
+                httpd.server_close()
+                continue
+            httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
         httpd.daemon_threads = True
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         servers.append(httpd)
@@ -633,12 +737,29 @@ def cdn_probe(c: dict, via_edge: bool, diag_ip: str = "203.0.113.10") -> dict:
     return _vless_probe(addr, c["port"], {"id": c["uuid"], "encryption": "none"}, stream, diag_ip)
 
 
+def hy2_probe(h: dict, diag_ip: str = "203.0.113.10") -> dict:
+    """Hysteria2 (QUIC/UDP + Salamander) with the probe user, pinned to the local self-signed cert."""
+    pin = cert_sha256(h.get("cert_file", ""))
+    if not pin:
+        return {"ok": False, "detail": "hysteria2 certificate not readable"}
+    out = {"protocol": "hysteria", "settings": {"version": 2, "address": h["host"], "port": h["port"]},
+           "streamSettings": {"network": "hysteria", "security": "tls",
+                              "tlsSettings": {"serverName": h["sni"], "alpn": ["h3"], "pinnedPeerCertSha256": pin},
+                              "hysteriaSettings": {"version": 2, "auth": h["auth"]},
+                              "finalmask": {"udp": [{"type": "salamander", "settings": {"password": h["obfs"]}}]}}}
+    return _proxy_probe(out, diag_ip)
+
+
 def _vless_probe(address: str, port_: int, user: dict, stream: dict, diag_ip: str) -> dict:
+    return _proxy_probe({"protocol": "vless", "settings": {"vnext": [
+        {"address": address, "port": port_, "users": [user]}]}, "streamSettings": stream}, diag_ip)
+
+
+def _proxy_probe(outbound: dict, diag_ip: str) -> dict:
     port = _free_port()
     conf = {"log": {"loglevel": "none"},
             "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": {"udp": False}}],
-            "outbounds": [{"protocol": "vless", "settings": {"vnext": [
-                {"address": address, "port": port_, "users": [user]}]}, "streamSettings": stream}]}
+            "outbounds": [outbound]}
     t0 = time.time()
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(conf, f)
@@ -759,6 +880,9 @@ def run_checks(cfg: dict, include_peers: bool = True) -> dict:
         p = dict(cfg["self_probe"], host="127.0.0.1")
         r = reality_probe(p, tr, cfg["diag_ip"])
         checks.append(_check(f"reality_{tr}_selfprobe", r["ok"], r.get("detail", ""), value=r.get("rtt_ms")))
+    if cfg.get("hy2"):
+        r = hy2_probe(cfg["hy2"], cfg["diag_ip"])
+        checks.append(_check("hysteria2_selfprobe", r["ok"], r.get("detail", ""), "warning", value=r.get("rtt_ms")))
     rc, out = _run([AWG_BIN, "show", cfg["awg_interface"]])
     checks.append(_check("awg_interface", rc == 0, out.splitlines()[0] if out else ""))
     if rc == 0:
@@ -776,6 +900,13 @@ def run_checks(cfg: dict, include_peers: bool = True) -> dict:
     checks.append(_check("diag_service", ok, out, "warning"))
     for lst in cfg["listeners"]:
         try:
+            if lst["transport"] == "sub":
+                import ssl
+                ctx = ssl.create_default_context()
+                ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE  # self-signed origin cert
+                with urllib.request.urlopen(f"https://127.0.0.1:{lst['port']}/healthz", timeout=4, context=ctx) as r:
+                    checks.append(_check("subscription_listener", r.status == 200, "ok", "warning"))
+                continue
             with urllib.request.urlopen(f"http://{lst['host']}:{lst['port']}/healthz", timeout=4) as r:
                 checks.append(_check(f"diag_{lst['transport']}", r.status == 200, "ok", "warning"))
         except Exception as e:

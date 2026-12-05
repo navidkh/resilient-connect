@@ -11,7 +11,7 @@ WORK = Path(os.environ["WORK"])
 STATE = Path(os.environ["VPNCTL_HOME"])
 DIAG = "http://203.0.113.10"
 VIA = {"mom-vision": 21080, "mom-xhttp": 21081, "dad-vision": 21082, "dad-xhttp": 21083,
-       "mom-cdn": 21084, "dad-cdn": 21085, "mom-device2": 21086}
+       "mom-cdn": 21084, "dad-cdn": 21085, "mom-device2": 21086, "mom-hy2": 21087, "dad-hy2": 21088}
 results = []
 
 
@@ -49,6 +49,29 @@ def report_payload(net="cellular"):
                        "browsing_history": ["must-be-dropped"]})
 
 
+SUB = "https://45.90.0.1:2083"   # production: https://<cdn-host>:2083 via Cloudflare
+SUB_ARGS = ("-k", "-A", "HiddifyNext/2.5.7 (ios) like ClashMeta v2ray sing-box")
+
+
+def subscription():
+    import base64
+    u = users()
+    code, body = curl(f"{SUB}/s/{u['mom']['sub_token']}", extra=SUB_ARGS)
+    links = base64.b64decode(body).decode().split() if code == 200 else []
+    want = (STATE / "out" / "users" / "mom" / "2-config-import.txt").read_text().split()
+    check("subscription: app gets mom's full config list", links == want, f"{code} {len(links)}")
+    check("subscription: includes Hysteria2 and all servers' links", any(l.startswith("hysteria2://") for l in links))
+    code, page = curl(f"{SUB}/s/{u['mom']['sub_token']}",
+                      extra=("-k", "-A", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Safari",
+                             "-H", "Accept: text/html"))
+    check("subscription: browser gets one-tap page", code == 200 and "hiddify://import/" in page
+          and u["mom"]["diag_token"] in page and "vless://" not in page, str(code))
+    code, _ = curl(f"{SUB}/s/{'A' * 24}", extra=SUB_ARGS)
+    check("subscription: unknown token refused", code == 404)
+    code, _ = curl(f"{SUB}/s/{u['dad']['sub_token']}", extra=SUB_ARGS)
+    check("subscription: each person has their own link", code == 200)
+
+
 def wait_ready():
     for _ in range(30):
         if curl(f"{DIAG}/healthz", via="mom-vision", timeout=3)[0] == 200:
@@ -60,7 +83,8 @@ def phase1():
     wait_ready()
     u = users()
     tok_mom = u["mom"]["diag_token"]
-    for via, transport in (("mom-vision", "reality-tcp"), ("mom-xhttp", "reality-xhttp"), ("mom-cdn", "cdn-xhttp")):
+    for via, transport in (("mom-vision", "reality-tcp"), ("mom-xhttp", "reality-xhttp"), ("mom-cdn", "cdn-xhttp"),
+                           ("mom-hy2", "hysteria2")):
         code, body = curl("http://45.91.0.2/", via=via)
         check(f"{via}: internet reachable through tunnel", code == 200 and "internet-ok" in body, f"{code} {body[:80]}")
         code, body = curl(f"{DIAG}/healthz", via=via)
@@ -84,6 +108,8 @@ def phase1():
     check("invalid diag token rejected", code == 404)
     code, _ = curl(f"{DIAG}/healthz", via="dad-vision")
     check("second user (dad) connects independently", code == 200)
+    code, _ = curl(f"{DIAG}/healthz", via="dad-hy2")
+    check("dad connects over Hysteria2 with his own password", code == 200)
 
     # AmneziaWG
     code, body = curl("http://45.91.0.2/", timeout=10)
@@ -156,6 +182,18 @@ def phase2():
     check("after revoke: dad (CDN) is refused", code != 200, str(code))
     code, _ = curl("http://45.91.0.2/", via="mom-cdn", timeout=8)
     check("after revoke: mom (CDN) still works", code == 200, str(code))
+    code, _ = curl("http://45.91.0.2/", via="dad-hy2", timeout=6)
+    check("after revoke: dad (Hysteria2) is refused", code != 200, str(code))
+    # QUIC: the client notices the restarted server only after its idle timeout, then reconnects by itself
+    t0 = time.time()
+    while True:
+        code, _ = curl("http://45.91.0.2/", via="mom-hy2", timeout=8)
+        if code == 200 or time.time() - t0 > 60:
+            break
+    check("after revoke: mom (Hysteria2) reconnects by itself", code == 200, str(code))
+    print(f"        (Hysteria2 back after {time.time() - t0:.0f}s)")
+    code, _ = curl(f"{SUB}/s/" + users()["dad"]["sub_token"], timeout=6, extra=SUB_ARGS)
+    check("after revoke: dad's subscription link is gone", code == 404, str(code))
     tok_dad = users()["dad"]["diag_token"]
     code, _ = curl(f"{DIAG}/t/{tok_dad}", via="mom-vision")
     check("after revoke: dad's diag token invalid", code == 404)
@@ -168,7 +206,7 @@ def agent():
     by = {c["id"]: c for c in st["checks"]}
     for cid in ("dns_resolve", "reality_target_reachable",
                 "reality_tcp_selfprobe", "reality_xhttp_selfprobe", "cdn_origin_selfprobe",
-                "xray_port", "awg_interface", "awg_port",
+                "xray_port", "awg_interface", "awg_port", "hysteria2_selfprobe", "subscription_listener",
                 "awg_peers", "firewall", "diag_reality-tcp", "diag_awg"):
         check(f"agent check {cid}", by.get(cid, {}).get("ok"), json.dumps(by.get(cid)))
     check("agent overall not FAIL", chk["overall"] != "FAIL", json.dumps(chk))
@@ -176,7 +214,7 @@ def agent():
     check("field reports stored (4 scripted + 1 from page logic)", len(reps) >= 4, str(len(reps)))
     check("reports attributed to correct user", all(r["user"] == "mom" for r in reps))
     check("reports carry server-side transport",
-          {"reality-tcp", "reality-xhttp", "cdn-xhttp", "awg"} <= {r["transport"] for r in reps})
+          {"reality-tcp", "reality-xhttp", "cdn-xhttp", "awg", "hysteria2"} <= {r["transport"] for r in reps})
     cdnrep = next(r for r in reps if r["transport"] == "cdn-xhttp")
     check("CDN report does not claim an operator", cdnrep["client_network"] is None and "CDN" in cdnrep.get("note", ""))
     awg = next(r for r in reps if r["transport"] == "awg")
@@ -191,7 +229,8 @@ def agent():
 
 
 if __name__ == "__main__":
-    {"phase1": phase1, "phase2": phase2, "agent": agent, "limits": limits}[sys.argv[1]]()
+    {"phase1": phase1, "phase2": phase2, "agent": agent, "limits": limits,
+     "subscription": subscription}[sys.argv[1]]()
     failed = [n for n, ok in results if not ok]
     print(f"  -> {len(results) - len(failed)}/{len(results)} passed")
     sys.exit(1 if failed else 0)

@@ -309,9 +309,21 @@ def view_user(st: State, name: str) -> str:
     cfg = (d / "2-config-import.txt").read_text()
     test = (d / "3-test-link-fa.txt").read_text()
     ls = _last_seen(st, name)
-    out = [f"<h1>{E(name)}</h1><p class=sub>{'Last connected ' + _rel(ls) if ls else 'Not connected yet'}</p>",
-           "<h2>Send these three messages, in order</h2>",
-           "<p class=sub>Tap Share and pick WhatsApp or Telegram. Each message is marked done after you share it.</p>"]
+    out = [f"<h1>{E(name)}</h1><p class=sub>{'Last connected ' + _rel(ls) if ls else 'Not connected yet'}</p>"]
+    sub = render.subscription_url(st, name)
+    if sub:
+        out.append("<h2>Send these two messages</h2><p class=sub>The link opens a page with big buttons: "
+                   "add to Hiddify, then test. Settings update by themselves after that.</p>")
+        for i, (title, hint, text) in enumerate([
+                ("A short note", "Persian, says which buttons to tap", profiles.message_sub_fa()),
+                ("Their personal link", "Keep it private. They can open it again any time to test.", sub)], 1):
+            out.append(f"""<div class=step id=k{i}><span class=n data-n={i}></span><b>{title}</b>
+<div class=preview dir=auto>{E(hint)}</div>
+<div class=acts><button onclick="sh('k{i}')">Share</button><button class=quiet onclick="cp('k{i}')">Copy</button></div>
+<textarea id=t-k{i} readonly>{E(text)}</textarea></div>""")
+        out.append("<details><summary>Older way: copy and paste</summary>")
+    out += ["<h2>Send these three messages, in order</h2>",
+            "<p class=sub>Tap Share and pick WhatsApp or Telegram. Each message is marked done after you share it.</p>"]
     steps = [
         ("How to set up", "Persian instructions", None),
         ("The connection", "Send exactly as-is. They copy it into Hiddify.", cfg),
@@ -328,7 +340,9 @@ def view_user(st: State, name: str) -> str:
 <div class=preview dir=auto>{E(hint)}</div>
 <div class=acts><button onclick="sh('s{i}')">Share</button><button class=quiet onclick="cp('s{i}')">Copy</button></div>
 <textarea id=t-s{i} readonly>{E(text)}</textarea></div>""")
-    svg = profiles.qr_svg(cfg)
+    if sub:
+        out.append("</details>")
+    svg = profiles.qr_svg(sub or cfg)
     if svg:
         out.append(f"<details><summary>Show QR code (setting up in person)</summary><div class=qr>"
                    f"<p class=sub>In Hiddify: + &rarr; Scan QR code.</p>{svg}</div></details>")

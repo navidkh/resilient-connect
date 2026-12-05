@@ -79,6 +79,18 @@ tools/install-ui.sh        # installs Tailscale (free plan), asks you to approve
 - **Who can use it:** only the Tailscale login(s) in `ui.allowed_logins`, checked through the `Tailscale-User-Login` header. Actions are POST requests with CSRF protection.
 - **Firewall:** Tailscale runs with `--netfilter-mode=off`, so the project's nftables rules stay in charge.
 
+## One-link onboarding and video calls
+
+Once the CDN hostname is set, a person's page in the admin UI shows **two messages**: a short Persian note and their personal link.
+They open the link, tap **Add to Hiddify**, connect, and tap **Test connection**. To test again later, they just open the same link.
+Hiddify refreshes the config list every 6 hours, so protocol changes need no action from them.
+
+Existing users who imported the old pasted text: send them the two new messages once. The new profile becomes the active one, and the old one can stay or be deleted.
+
+Hysteria2 (`S1-H2`) runs on UDP 443 and is the best option for calls on lossy mobile data.
+Hiddify picks among the configs automatically, so nobody needs to choose. If MCI blocks UDP, the TCP configs keep working.
+After a `vpnctl push` (which restarts Xray), Hysteria2 clients reconnect by themselves within about 30 seconds. In the lab test it took 23 s.
+
 ## Device limits
 
 Limit how many devices may use one person's connection **at the same time**:

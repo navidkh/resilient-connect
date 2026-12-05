@@ -80,6 +80,8 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
   -addext "subjectAltName=DNS:cdn.e2e.test" -keyout /etc/xray/cdn.key -out /etc/xray/cdn.crt 2>/dev/null
 CDN_PIN="$(openssl x509 -in /etc/xray/cdn.crt -outform DER | sha256sum | awk '{print $1}')"
 export CDN_PIN
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=www.e2e-target.test" \
+  -keyout /etc/xray/hy2.key -out /etc/xray/hy2.crt 2>/dev/null
 "${VPNCTL[@]}" user add mom --no-push >/dev/null
 "${VPNCTL[@]}" user add dad --no-push >/dev/null
 "${VPNCTL[@]}" user limit mom 1 --no-push >/dev/null
@@ -123,6 +125,7 @@ start_clients() {
     ip netns exec rc-cli "$SINGBOX_BIN" run -c "$WORK/sb-$u.json" >"$WORK/sb-$u.log" 2>&1 & PIDS+=($!)
     ip netns exec rc-cli "$XRAY_BIN" run -c "$WORK/xh-$u.json" >"$WORK/xh-$u.log" 2>&1 & PIDS+=($!)
     ip netns exec rc-cli "$XRAY_BIN" run -c "$WORK/cdn-$u.json" >"$WORK/cdn-$u.log" 2>&1 & PIDS+=($!)
+    ip netns exec rc-cli "$SINGBOX_BIN" run -c "$WORK/hy-$u.json" >"$WORK/hy-$u.log" 2>&1 & PIDS+=($!)
   done
   ip netns exec rc-cli2 "$SINGBOX_BIN" run -c "$WORK/sb-mom2.json" >"$WORK/sb-mom2.log" 2>&1 & PIDS+=($!)
   log "client: AmneziaWG (mom)"
@@ -144,6 +147,8 @@ start_clients
 log "running assertions"
 export WORK REPO
 ip netns exec rc-cli python3 "$HERE/assertions.py" phase1
+log "subscription link (auto-updating profile)"
+ip netns exec rc-cli python3 "$HERE/assertions.py" subscription
 log "device limit (mom: 1 device; a second device on another IP must be refused)"
 ip netns exec rc-cli python3 "$HERE/assertions.py" limits
 

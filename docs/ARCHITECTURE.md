@@ -34,10 +34,20 @@ repo/
 |---|---|---|---|
 | `S1-Main`, `S2-Main` | VLESS + REALITY + Vision (raw TCP) | 443/tcp | Best performance. The TLS handshake is indistinguishable from the camouflage site, and probes see the real camouflage site. |
 | `S1-Backup`, `S2-Backup` | VLESS + REALITY + XHTTP | 443/tcp (fallback from the same inbound) | A different traffic shape (HTTP/2 request streams). It helps where long-lived TLS flows to one IP get throttled. |
+| `S1-H2`, `S2-H2` | Hysteria2 (QUIC) + Salamander obfuscation, per-user password | 443/udp | Built for lossy, high-latency mobile links: losing a packet does not stall everything behind it the way it does in a TCP tunnel, so voice and video calls hold up better. Salamander scrambles the QUIC packets so they do not look like Hysteria. Self-signed certificate (`/etc/xray/hy2.crt`); clients skip verification, and the per-user password is the authentication. |
 | `S1-CDN` (optional, see [CDN.md](CDN.md)) | VLESS + XHTTP + TLS **through Cloudflare** | 2053/tcp, Cloudflare IPs only | Survives blocking of the server IP: the phone only talks to shared Cloudflare addresses. |
 | `awg-S1.conf`, `awg-S2.conf` | AmneziaWG 2.0 | random 20000–59999/udp | Fully independent of TCP/TLS. Junk packets, padded handshakes (S1–S4), randomised headers (H1–H4) and a CPS signature packet (I1) remove the WireGuard fingerprint. |
 
-A single paste gives Hiddify all four REALITY configs. Hiddify tests them and connects through the fastest one that works, so if one server or transport is blocked, it uses another without the user doing anything.
+### Subscription link (auto-updating profile)
+
+With a CDN hostname configured, every person also gets one personal link,
+`https://<cdn-host>:2083/s/<token>`, served by the agent through Cloudflare (the firewall admits only Cloudflare on 2083):
+
+- **In Hiddify** (and other VPN apps, detected by User-Agent) it returns the person's full config list, with `profile-update-interval: 6`. Hiddify re-fetches it on its own, so new servers or protocols reach the phone without re-importing.
+- **In a browser** it returns a Persian page with two big buttons: *Add to Hiddify* (`hiddify://import/...`) and *Test connection* (the personal diagnostic link). The page never contains the configs themselves.
+- `user rotate` changes the token (the old link returns 404), and `user revoke` removes it. Nothing is logged; the rate limit is kept in memory only.
+
+A single paste gives Hiddify all REALITY and Hysteria2 configs. Hiddify tests them and connects through the fastest one that works, so if one server or transport is blocked, it uses another without the user doing anything.
 
 AmneziaWG is kept as a separate profile that is sent only when needed. Mixing a WireGuard-type config into the same import is not reliably supported by every client version, and the separate profile keeps the first onboarding to a single paste.
 

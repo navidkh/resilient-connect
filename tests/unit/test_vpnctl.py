@@ -125,11 +125,21 @@ def test_cost_tracking(st):
 
 
 # ------------------------------------------------------------------ render
+def _cert(tmp_path):
+    c, k = tmp_path / "c.pem", tmp_path / "k.pem"
+    if not c.exists():
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                        "-nodes", "-days", "2", "-subj", "/CN=edge.example.com",
+                        "-keyout", str(k), "-out", str(c)], check=True, capture_output=True)
+    return str(c), str(k)
+
+
 def test_xray_config_is_valid(st, tmp_path):
     if not Path(XRAY).exists():
         pytest.skip("xray binary not available")
     ops.add_user(st, "mom")
-    cfg = render.xray_server_config(st, "s1")
+    c, k = _cert(tmp_path)
+    cfg = render.xray_server_config(st, "s1", hy2_cert=c, hy2_key=k)
     # use a temp socket path the test user can create
     s = json.dumps(cfg).replace(render.XHTTP_SOCKET, str(tmp_path / "x.sock"))
     p = tmp_path / "x.json"
@@ -155,9 +165,14 @@ def test_xray_privacy_and_safety_settings(st):
 def test_vless_links(st):
     u = ops.add_user(st, "mom")
     links = render.vless_links(st, "mom")
-    assert [r for r, _ in links] == ["S1-Main", "S2-Main", "S1-Backup", "S2-Backup"]
+    assert [r for r, _ in links] == ["S1-Main", "S2-Main", "S1-H2", "S2-H2", "S1-Backup", "S2-Backup"]
     for remark, link in links:
         p = urllib.parse.urlparse(link)
+        if "H2" in remark:
+            q = dict(urllib.parse.parse_qsl(p.query))
+            assert p.scheme == "hysteria2" and p.username == u["hy2_auth"] and p.port == 443
+            assert q["obfs"] == "salamander" and q["obfs-password"] and q["insecure"] == "1"
+            continue
         q = dict(urllib.parse.parse_qsl(p.query))
         assert p.scheme == "vless" and p.username == u["uuid"] and p.port == 443
         assert q["security"] == "reality" and q["fp"] == "chrome" and q["pbk"] and q["sid"]
@@ -199,7 +214,7 @@ def test_profile_package(st):
     assert not str(d).startswith(str(ROOT)), "profiles must never be written inside the repo"
     assert "http://203.0.113.10/t/" in (d / "3-test-link-fa.txt").read_text()
     imp = (d / "2-config-import.txt").read_text().strip().splitlines()
-    assert len(imp) == 4 and all(l.startswith("vless://") for l in imp)
+    assert len(imp) == 6 and all(l.startswith(("vless://", "hysteria2://")) for l in imp)
 
 
 # ------------------------------------------------------------------ backup
@@ -384,7 +399,7 @@ def test_cdn_links_and_config(st, tmp_path):
     assert all("CDN" not in r for r, _ in render.vless_links(st, "mom"))
     ops.set_cdn(st, "s1", "edge.example.com")
     links = dict(render.vless_links(st, "mom"))
-    assert list(links) == ["S1-Main", "S2-Main", "S1-CDN", "S1-Backup", "S2-Backup"]
+    assert list(links) == ["S1-Main", "S2-Main", "S1-H2", "S2-H2", "S1-CDN", "S1-Backup", "S2-Backup"]
     p = urllib.parse.urlparse(links["S1-CDN"])
     q = dict(urllib.parse.parse_qsl(p.query))
     assert p.hostname == "edge.example.com" and p.port == 2053 and p.username == u["uuid"]
@@ -407,7 +422,8 @@ def test_cdn_links_and_config(st, tmp_path):
                         "-keyout", str(tmp_path / "k.pem"), "-out", str(tmp_path / "c.pem")],
                        check=True, capture_output=True)
         ops.add_user(st, "dad")
-        cfg = render.xray_server_config(st, "s1", cdn_cert=str(tmp_path / "c.pem"), cdn_key=str(tmp_path / "k.pem"))
+        cfg = render.xray_server_config(st, "s1", cdn_cert=str(tmp_path / "c.pem"), cdn_key=str(tmp_path / "k.pem"),
+                                        hy2_cert=str(tmp_path / "c.pem"), hy2_key=str(tmp_path / "k.pem"))
         f = tmp_path / "x.json"
         f.write_text(json.dumps(cfg).replace(render.XHTTP_SOCKET, str(tmp_path / "x.sock")))
         r = subprocess.run([XRAY, "run", "-test", "-c", str(f)], capture_output=True, text=True)
@@ -428,6 +444,8 @@ def test_cdn_firewall_only_cloudflare(st, tmp_path):
     assert r.returncode == 0, r.stderr
     assert "elements = { 173.245.48.0/20, 104.16.0.0/13 }" in r.stdout
     assert "tcp dport $CDN_PORT ip saddr @cdn_sources accept" in r.stdout and "define CDN_PORT = 2053" in r.stdout
+    assert "tcp dport $SUB_PORT ip saddr @cdn_sources accept" in r.stdout and "define SUB_PORT = 2083" in r.stdout
+    assert "udp dport $HY2_PORT accept" in r.stdout and "define HY2_PORT = 443" in r.stdout
 
 
 def test_cloudflare_is_not_reported_as_operator():
@@ -483,3 +501,103 @@ def test_device_limit_in_config(st):
     assert "RoutingService" in render.xray_server_config(st, "s1")["api"]["services"]
     ops.set_device_limit(st, "mom", 0)
     assert render.agent_config(st, "s1")["device_limits"] == {}
+
+
+# ------------------------------------------------------------------ Hysteria2 + subscription link
+def test_hysteria2_per_user_and_revocation(st):
+    u = ops.add_user(st, "mom")
+    ops.add_user(st, "dad")
+    hy = next(i for i in render.xray_server_config(st, "s1")["inbounds"] if i["tag"] == "hy2")
+    auths = {c["email"]: c["auth"] for c in hy["settings"]["clients"]}
+    assert auths["mom"] == u["hy2_auth"] and auths["dad"] != u["hy2_auth"] and len(set(auths.values())) == 3
+    assert hy["streamSettings"]["finalmask"]["udp"][0]["type"] == "salamander"
+    assert hy["streamSettings"]["finalmask"]["udp"][0]["settings"]["password"] == st.servers["s1"]["hy2"]["obfs"]
+    old = u["hy2_auth"]
+    ops.rotate_user(st, "mom")
+    assert old not in json.dumps(render.xray_server_config(st, "s1"))
+    ops.revoke_user(st, "mom")
+    assert "mom" not in json.dumps(render.xray_server_config(st, "s1")["inbounds"])
+    # diag routing: the hysteria2 inbound reaches only its own diag port
+    rules = render.xray_server_config(st, "s1")["routing"]["rules"]
+    assert {"inboundTag": ["hy2"], "ip": [render.DIAG_IP], "outboundTag": "diag-hy2"} in rules
+
+
+def test_migration_adds_new_secrets(st):
+    ops.add_user(st, "mom")
+    raw = json.loads((st.root / "users.json").read_text())
+    for k in ("hy2_auth", "sub_token"):
+        raw["mom"].pop(k)
+    (st.root / "users.json").write_text(json.dumps(raw))
+    srv = json.loads((st.root / "servers.json").read_text())
+    srv["s1"].pop("hy2")
+    (st.root / "servers.json").write_text(json.dumps(srv))
+    st2 = State.load()
+    assert st2.users["mom"]["hy2_auth"] and st2.users["mom"]["sub_token"] and st2.servers["s1"]["hy2"]["obfs"]
+    assert State.load().users["mom"]["sub_token"] == st2.users["mom"]["sub_token"]  # persisted, stable
+
+
+def test_subscription_link(st):
+    import base64
+    u = ops.add_user(st, "mom")
+    assert render.subscription_url(st, "mom") is None  # needs the Cloudflare hostname
+    assert render.agent_config(st, "s1")["subscriptions"] == {}
+    with pytest.raises(StateError):
+        ops.set_cdn(st, "s1", "edge.example.com", port=2083)
+    ops.set_cdn(st, "s1", "edge.example.com")
+    url = render.subscription_url(st, "mom")
+    assert url == f"https://edge.example.com:2083/s/{u['sub_token']}"
+    subs = render.agent_config(st, "s1")["subscriptions"]
+    entry = subs[u["sub_token"]]
+    lines = base64.b64decode(entry["content"]).decode().split()
+    assert lines == [l for _, l in render.vless_links(st, "mom")]
+    assert entry["test_url"] == render.diag_url(u) and entry["url"] == url
+    assert any(l.startswith("hysteria2://") for l in lines)
+    assert any(l["transport"] == "sub" and l["port"] == 2083 for l in render.agent_config(st, "s1")["listeners"])
+    old = u["sub_token"]
+    ops.rotate_user(st, "mom")
+    assert old not in render.agent_config(st, "s1")["subscriptions"]
+    ops.revoke_user(st, "mom")
+    assert render.agent_config(st, "s1")["subscriptions"] == {}
+
+
+def test_subscription_server(st, monkeypatch):
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    u = ops.add_user(st, "mom")
+    ops.set_cdn(st, "s1", "edge.example.com")
+    cfg = render.agent_config(st, "s1")
+    monkeypatch.setattr(vpn_agent.LIVE, "get", lambda: cfg)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), vpn_agent.SubHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def get(path, ua="HiddifyNext/2.5.7 (ios)", accept="*/*"):
+        r = urllib.request.Request(base + path, headers={"User-Agent": ua, "Accept": accept})
+        try:
+            with urllib.request.urlopen(r) as resp:
+                return resp.status, resp.read().decode(), dict(resp.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, "", {}
+    try:
+        code, body, hdr = get(f"/s/{u['sub_token']}")
+        assert code == 200 and body == cfg["subscriptions"][u["sub_token"]]["content"]
+        assert hdr["profile-update-interval"] == "6"
+        code, page, hdr = get(f"/s/{u['sub_token']}", ua="Mozilla/5.0 (iPhone) Safari", accept="text/html,*/*")
+        assert code == 200 and "hiddify://import/https://edge.example.com:2083/s/" in page
+        assert render.diag_url(u) in page and "vless://" not in page and "default-src 'none'" in hdr["Content-Security-Policy"]
+        assert get("/s/" + "x" * 24)[0] == 404
+        assert get("/")[0] == 404 and get("/t/abc")[0] == 404
+    finally:
+        httpd.shutdown()
+
+
+def test_ui_offers_one_link_when_cdn_set(st):
+    ops.add_user(st, "mom")
+    from vpnctl import webui
+    assert "Their personal link" not in webui.view_user(st, "mom")
+    ops.set_cdn(st, "s1", "edge.example.com")
+    page = webui.view_user(st, "mom")
+    assert "Their personal link" in page and render.subscription_url(st, "mom") in page
+    assert "Older way" in page
