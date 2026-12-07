@@ -90,6 +90,11 @@ def db() -> sqlite3.Connection:
     CREATE TABLE IF NOT EXISTS activity(user TEXT, protocol TEXT, last_seen TEXT, bytes_total INTEGER,
         last_counter INTEGER, PRIMARY KEY(user, protocol));
     CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+    -- usage: per person only DAILY byte totals (local day); totals/protocols hourly. No destinations, no IPs.
+    CREATE TABLE IF NOT EXISTS usage_user_day(day TEXT, user TEXT, up INTEGER, down INTEGER, PRIMARY KEY(day, user));
+    CREATE TABLE IF NOT EXISTS usage_hour(hour TEXT, kind TEXT, key TEXT, up INTEGER, down INTEGER,
+        PRIMARY KEY(hour, kind, key));
+    CREATE TABLE IF NOT EXISTS sys5(ts TEXT PRIMARY KEY, cpu REAL, mem REAL, load REAL, rx REAL, tx REAL);
     """)
     return con
 
@@ -528,6 +533,285 @@ class DeviceLimiter:
             print(f"device limit apply failed for {user}: {e}", file=sys.stderr)
 
 
+# =============================================================== usage meter
+METER_INTERVAL = int(os.environ.get("VPN_AGENT_METER_INTERVAL", "15"))
+PROC = Path(os.environ.get("VPN_AGENT_PROC", "/proc"))
+
+
+def _tz(cfg: dict):
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(cfg.get("timezone") or "UTC")
+    except Exception:
+        return dt.timezone.utc
+
+
+def read_counters(cfg: dict) -> dict:
+    """Cumulative byte counters right now: {"user": {name: [up, down]}, "proto": {tag: [up, down]}}.
+    up = from the phone to the server (upload), down = to the phone."""
+    out: dict = {"user": {}, "proto": {}}
+    rc, txt = _run([XRAY_BIN, "api", "statsquery", f"--server={cfg.get('xray_api', '127.0.0.1:10085')}"], timeout=5)
+    if rc == 0:
+        try:
+            for s in json.loads(txt).get("stat", []):
+                p = s["name"].split(">>>")
+                if len(p) != 4 or p[2] != "traffic":
+                    continue
+                v = int(s.get("value", 0))
+                i = 0 if p[3] == "uplink" else 1
+                if p[0] == "user" and p[1] != "probe":
+                    out["user"].setdefault(p[1], [0, 0])[i] += v
+                elif p[0] == "inbound" and p[1] not in ("api",):
+                    out["proto"].setdefault(p[1], [0, 0])[i] += v
+        except (ValueError, KeyError):
+            pass
+    rc, txt = _run([AWG_BIN, "show", cfg.get("awg_interface", "awg0"), "dump"], timeout=5)
+    if rc == 0:
+        awg = [0, 0]
+        for line in txt.splitlines()[1:]:
+            f = line.split("\t")
+            if len(f) < 7:
+                continue
+            user = cfg.get("awg_ips", {}).get(f[3].split("/")[0])
+            rx, tx = int(f[5] or 0), int(f[6] or 0)   # server view: rx = user's upload
+            if user:
+                u = out["user"].setdefault(user, [0, 0])
+                u[0] += rx
+                u[1] += tx
+            awg[0] += rx
+            awg[1] += tx
+        out["proto"]["awg"] = awg
+    return out
+
+
+def _wan_iface() -> str | None:
+    try:
+        for line in (PROC / "net/route").read_text().splitlines()[1:]:
+            f = line.split()
+            if len(f) > 2 and f[1] == "00000000":
+                return f[0]
+    except OSError:
+        pass
+    return None
+
+
+def read_system() -> dict:
+    s: dict = {}
+    try:
+        cpu = [int(x) for x in (PROC / "stat").read_text().splitlines()[0].split()[1:]]
+        s["cpu_total"], s["cpu_idle"] = sum(cpu[:8]), cpu[3] + (cpu[4] if len(cpu) > 4 else 0)
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        la = (PROC / "loadavg").read_text().split()
+        s["load"] = [float(la[0]), float(la[1]), float(la[2])]
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        mi = {l.split(":")[0]: int(l.split()[1]) for l in (PROC / "meminfo").read_text().splitlines() if ":" in l}
+        s["mem_total_mb"] = round(mi["MemTotal"] / 1024)
+        s["mem_used_pct"] = round(100 * (1 - mi["MemAvailable"] / mi["MemTotal"]), 1)
+    except (OSError, ValueError, KeyError, ZeroDivisionError):
+        pass
+    try:
+        s["uptime_s"] = int(float((PROC / "uptime").read_text().split()[0]))
+    except (OSError, ValueError):
+        pass
+    try:
+        import shutil
+        du = shutil.disk_usage("/")
+        s["disk_used_pct"] = round(100 * du.used / du.total, 1)
+    except OSError:
+        pass
+    iface = _wan_iface()
+    if iface:
+        try:
+            for line in (PROC / "net/dev").read_text().splitlines()[2:]:
+                name, _, rest = line.partition(":")
+                if name.strip() == iface:
+                    f = rest.split()
+                    s["nic"] = [int(f[0]), int(f[8])]   # rx, tx bytes
+        except (OSError, ValueError, IndexError):
+            pass
+    s["cpus"] = os.cpu_count() or 1
+    return s
+
+
+def _delta(now: int, before: int | None) -> int:
+    if before is None:
+        return 0
+    return now - before if now >= before else now   # counter reset (xray restart / peer re-added)
+
+
+class Meter:
+    """Samples counters every METER_INTERVAL s. Cheap: one xray API call, one `awg show`, a few /proc reads."""
+
+    def __init__(self):
+        self.prev: dict | None = None
+        self.prev_sys: dict | None = None
+        self.prev_t = 0.0
+        self.sys_acc: list = []
+
+    def cycle(self, cfg: dict, con=None, now: float | None = None) -> dict:
+        now = now or time.time()
+        cur, sysn = read_counters(cfg), read_system()
+        dtime = max(now - self.prev_t, 1e-6) if self.prev else None
+        live: dict = {"at": utcnow(), "interval_s": round(dtime or 0), "user": {}, "proto": {}, "system": {}}
+        con = con or db()
+        tz = _tz(cfg)
+        ts = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+        day, hour = ts.astimezone(tz).date().isoformat(), ts.strftime("%Y-%m-%dT%H")
+        tot = [0, 0]
+        if self.prev is not None:
+            for kind in ("user", "proto"):
+                for key, (u, d) in cur[kind].items():
+                    pu, pd = self.prev[kind].get(key, (None, None))
+                    du, dd = _delta(u, pu), _delta(d, pd)
+                    if pu is None:      # first time seen since start: count from zero only if counter is fresh
+                        du, dd = (u, d) if (u + d) < 50 * 1024 * 1024 else (0, 0)
+                    live[kind][key] = {"up_bps": round(du * 8 / dtime), "down_bps": round(dd * 8 / dtime)}
+                    if du or dd:
+                        con.execute("INSERT INTO usage_hour VALUES(?,?,?,?,?) ON CONFLICT(hour,kind,key) DO UPDATE "
+                                    "SET up=up+excluded.up, down=down+excluded.down", (hour, kind, key, du, dd))
+                        if kind == "user":
+                            tot[0] += du
+                            tot[1] += dd
+                            con.execute("INSERT INTO usage_user_day VALUES(?,?,?,?) ON CONFLICT(day,user) DO UPDATE "
+                                        "SET up=up+excluded.up, down=down+excluded.down", (day, key, du, dd))
+            if tot[0] or tot[1]:
+                con.execute("INSERT INTO usage_hour VALUES(?,?,?,?,?) ON CONFLICT(hour,kind,key) DO UPDATE "
+                            "SET up=up+excluded.up, down=down+excluded.down", (hour, "total", "all", *tot))
+        live["total"] = {"up_bps": round(tot[0] * 8 / dtime) if dtime else 0,
+                         "down_bps": round(tot[1] * 8 / dtime) if dtime else 0}
+        # system load
+        sy = live["system"]
+        for k in ("load", "mem_total_mb", "mem_used_pct", "uptime_s", "disk_used_pct", "cpus"):
+            if k in sysn:
+                sy[k] = sysn[k]
+        if self.prev_sys and "cpu_total" in sysn and "cpu_total" in self.prev_sys:
+            dt_ = sysn["cpu_total"] - self.prev_sys["cpu_total"]
+            di = sysn["cpu_idle"] - self.prev_sys["cpu_idle"]
+            sy["cpu_pct"] = round(100 * (1 - di / dt_), 1) if dt_ > 0 else 0.0
+        if self.prev_sys and "nic" in sysn and "nic" in self.prev_sys and dtime:
+            sy["nic_rx_bps"] = round(_delta(sysn["nic"][0], self.prev_sys["nic"][0]) * 8 / dtime)
+            sy["nic_tx_bps"] = round(_delta(sysn["nic"][1], self.prev_sys["nic"][1]) * 8 / dtime)
+        if "cpu_pct" in sy:
+            self.sys_acc.append((sy["cpu_pct"], sy.get("mem_used_pct", 0), (sy.get("load") or [0])[0],
+                                 sy.get("nic_rx_bps", 0), sy.get("nic_tx_bps", 0)))
+        slot = ts.replace(minute=ts.minute - ts.minute % 5, second=0, microsecond=0)
+        if self.sys_acc and (not hasattr(self, "slot") or self.slot != slot):
+            if hasattr(self, "slot"):
+                n = len(self.sys_acc)
+                avg = [round(sum(x[i] for x in self.sys_acc) / n, 1) for i in range(5)]
+                con.execute("INSERT OR REPLACE INTO sys5 VALUES(?,?,?,?,?,?)", (self.slot.isoformat(), *avg))
+                self.sys_acc = []
+            self.slot = slot
+        if ts.minute == 0 and ts.second < METER_INTERVAL:   # hourly housekeeping
+            con.execute("DELETE FROM sys5 WHERE ts < ?", ((ts - dt.timedelta(days=35)).isoformat(),))
+            con.execute("DELETE FROM usage_hour WHERE hour < ?", ((ts - dt.timedelta(days=400)).strftime("%Y-%m-%dT%H"),))
+            con.execute("DELETE FROM usage_user_day WHERE day < ?", ((ts - dt.timedelta(days=800)).date().isoformat(),))
+        con.commit()
+        self.prev, self.prev_sys, self.prev_t = cur, sysn, now
+        if dtime:
+            _write_json(STATE_DIR / "live.json", live)
+        return live
+
+
+def _write_json(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj))
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def meter_loop() -> None:
+    m = Meter()
+    con = None
+    while True:
+        try:
+            con = con or db()
+            m.cycle(LIVE.get(), con)
+        except Exception as e:
+            print(f"usage meter error: {e}", file=sys.stderr)
+            con = None
+        time.sleep(METER_INTERVAL)
+
+
+def usage_summary(cfg: dict, con=None, today: dt.date | None = None) -> dict:
+    """Totals for the admin panel and the daily/weekly/monthly reports (local days in cfg['timezone'])."""
+    con = con or db()
+    tz = _tz(cfg)
+    today = today or dt.datetime.now(tz).date()
+    week0 = today - dt.timedelta(days=today.weekday())            # Monday
+    month0 = today.replace(day=1)
+    prev_month_end = month0 - dt.timedelta(days=1)
+    periods = {"today": (today, today), "yesterday": (today - dt.timedelta(days=1),) * 2,
+               "this_week": (week0, today), "last_7d": (today - dt.timedelta(days=6), today),
+               "last_week": (week0 - dt.timedelta(days=7), week0 - dt.timedelta(days=1)),
+               "this_month": (month0, today), "last_month": (prev_month_end.replace(day=1), prev_month_end),
+               "last_30d": (today - dt.timedelta(days=29), today)}
+    out: dict = {"timezone": str(tz), "today": today.isoformat(), "periods": {}}
+    for name, (a, b) in periods.items():
+        rows = con.execute("SELECT user, SUM(up), SUM(down) FROM usage_user_day WHERE day BETWEEN ? AND ? "
+                           "GROUP BY user", (a.isoformat(), b.isoformat())).fetchall()
+        users = {u: {"up": up or 0, "down": dn or 0} for u, up, dn in rows}
+        out["periods"][name] = {"from": a.isoformat(), "to": b.isoformat(), "users": users,
+                                "total": {"up": sum(v["up"] for v in users.values()),
+                                          "down": sum(v["down"] for v in users.values())}}
+    start = (today - dt.timedelta(days=30)).isoformat()
+    out["daily"] = [{"day": d, "up": u or 0, "down": dn or 0} for d, u, dn in con.execute(
+        "SELECT day, SUM(up), SUM(down) FROM usage_user_day WHERE day >= ? GROUP BY day ORDER BY day", (start,))]
+    out["daily_user"] = {}
+    for d, u, up, dn in con.execute("SELECT day, user, up, down FROM usage_user_day WHERE day >= ? ORDER BY day", (start,)):
+        out["daily_user"].setdefault(u, []).append({"day": d, "up": up, "down": dn})
+    since_h = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).strftime("%Y-%m-%dT%H")
+    out["protocols_30d"] = {k: {"up": u or 0, "down": d or 0} for k, u, d in con.execute(
+        "SELECT key, SUM(up), SUM(down) FROM usage_hour WHERE kind='proto' AND hour >= ? GROUP BY key", (since_h,))}
+    since_24 = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24)).isoformat()
+    out["system_24h"] = [{"ts": t, "cpu": c, "mem": m, "load": l, "rx": rx, "tx": tx} for t, c, m, l, rx, tx in
+                         con.execute("SELECT * FROM sys5 WHERE ts >= ? ORDER BY ts", (since_24,))]
+    peak = con.execute("SELECT MAX(rx), MAX(tx), MAX(cpu) FROM sys5 WHERE ts >= ?",
+                       ((dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=7)).isoformat(),)).fetchone()
+    out["peak_7d"] = {"rx_bps": peak[0], "tx_bps": peak[1], "cpu_pct": peak[2]}
+    for days in (7, 30):
+        since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()
+        counts = dict(con.execute("SELECT overall, COUNT(*) FROM checks WHERE at > ? GROUP BY overall", (since,)).fetchall())
+        n = sum(counts.values())
+        out[f"availability_{days}d"] = round(100 * (counts.get("OK", 0) + counts.get("WARN", 0)) / n, 2) if n else None
+    try:
+        out["live"] = json.loads((STATE_DIR / "live.json").read_text())
+    except (OSError, ValueError):
+        out["live"] = None
+    return out
+
+
+def usage_report_text(u: dict) -> str:
+    """Yesterday every day; last week on Mondays; last month on the 1st."""
+    today = dt.date.fromisoformat(u["today"])
+    blocks = [("Yesterday", "yesterday")]
+    if today.weekday() == 0:
+        blocks.append(("Last week", "last_week"))
+    if today.day == 1:
+        blocks.append(("Last month", "last_month"))
+    lines = []
+    for label, key in blocks:
+        p = u["periods"][key]
+        t = p["total"]
+        top = sorted(p["users"].items(), key=lambda kv: -(kv[1]["up"] + kv[1]["down"]))[:5]
+        who = ", ".join(f"{n} {human_bytes(v['up'] + v['down'])}" for n, v in top) or "no traffic"
+        lines.append(f"{label} ({p['from']}..{p['to']}): down {human_bytes(t['down'])}, up {human_bytes(t['up'])}; {who}")
+    return "\n".join(lines)
+
+
+def human_bytes(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1000
+    return f"{n:.1f} TB"
+
+
 def limiter_loop() -> None:
     lim = DeviceLimiter()
     while True:
@@ -538,6 +822,8 @@ def limiter_loop() -> None:
         time.sleep(LIMIT_INTERVAL)
 
 
+IOS_APP = "https://apps.apple.com/app/id6596777532"                       # Hiddify Proxy & VPN
+ANDROID_APP = "https://play.google.com/store/apps/details?id=app.hiddify.com"
 _APP_UA = re.compile(r"hiddify|sing-?box|clash|v2ray|streisand|shadowrocket|nekobox|foxray|karing", re.I)
 
 
@@ -560,11 +846,14 @@ h1{{font-size:24px;margin:0 0 6px}}
 .n{{display:inline-grid;place-items:center;width:30px;height:30px;border-radius:50%;background:#1f4e79;color:#fff;font-weight:700;margin-left:8px}}
 a.b{{display:block;text-align:center;text-decoration:none;font-weight:700;font-size:20px;border-radius:14px;padding:16px;margin-top:12px}}
 .p{{background:#1f4e79;color:#fff}} .t{{background:#1aa39a;color:#fff}}
+.s{{background:#fff;color:#1f4e79;border:2px solid #1f4e79;font-size:17px;padding:12px}}
 small{{color:#5b7083}}
 </style></head><body><main>
 <h1>سلام 🌷</h1><p>فقط دکمه‌ها را به ترتیب بزنید.</p>
-<div class=card><span class=n>۱</span><b>اگر Hiddify ندارید</b>
-<p><small>از App Store یا Google Play برنامه «Hiddify» را نصب کنید، بعد به همین صفحه برگردید.</small></p></div>
+<div class=card><span class=n>۱</span><b>نصب Hiddify (اگر ندارید)</b>
+<a class="b s" href="{IOS_APP}">آیفون: App Store</a>
+<a class="b s" href="{ANDROID_APP}">اندروید: Google Play</a>
+<p><small>بعد از نصب، به همین صفحه برگردید (همان لینک را دوباره باز کنید).</small></p></div>
 <div class=card><span class=n>۲</span><b>افزودن به Hiddify</b>
 <a class="b p" href="{e(add)}">افزودن به Hiddify</a>
 <p><small>Hiddify باز می‌شود. اگر پرسید، «تأیید» یا «Add» را بزنید. بعد دکمه بزرگ وسط را بزنید و «Allow» را بزنید.</small></p></div>
@@ -631,6 +920,7 @@ def serve(cfg: dict) -> None:
     servers = []
     LIVE.get()
     threading.Thread(target=limiter_loop, daemon=True).start()
+    threading.Thread(target=meter_loop, daemon=True).start()
     for lst in cfg["listeners"]:
         if lst["transport"] == "sub":
             handler = SubHandler
@@ -996,6 +1286,10 @@ def daily_report(cfg: dict) -> str:
     text = (f"Daily report: health checks OK/WARN {uptime}% of {total} runs; now {st.get('overall', '?')}. "
             f"Users active in 24h: {len(active)}/{len(cfg.get('users', []))}. "
             f"Field tests in 24h: {len(verdicts)} {dict((v, verdicts.count(v)) for v in set(verdicts)) if verdicts else ''}")
+    try:
+        text += "\n" + usage_report_text(usage_summary(cfg, con))
+    except sqlite3.Error:
+        pass
     send_alert(cfg, text)
     return text
 
@@ -1011,8 +1305,12 @@ def export(cfg: dict, n_reports: int = 200) -> dict:
     for user, proto, ls, b, _ in con.execute("SELECT * FROM activity"):
         act.setdefault(user, {})[proto] = {"last_seen": ls, "bytes": b}
     devices = json.loads((STATE_DIR / "devices.json").read_text()) if (STATE_DIR / "devices.json").exists() else {}
+    try:
+        usage = usage_summary(cfg, con)
+    except sqlite3.Error as e:
+        usage = {"error": str(e)}
     return {"server": cfg["server"], "exported_at": utcnow(), "status": status, "reports": reports,
-            "history": hist, "activity": act, "devices": devices.get("users", {})}
+            "history": hist, "activity": act, "devices": devices.get("users", {}), "usage": usage}
 
 
 def main(argv=None):
@@ -1027,7 +1325,12 @@ def main(argv=None):
     pr = sub.add_parser("probe")
     pr.add_argument("--transport", default="tcp", choices=["tcp", "xhttp"])
     sub.add_parser("version")
+    sub.add_parser("live")
     a = ap.parse_args(argv)
+    if a.cmd == "live":   # cheap: what the meter wrote in the last ~15 s
+        p = STATE_DIR / "live.json"
+        print(p.read_text() if p.exists() else "{}")
+        return 0
     if a.cmd == "version":
         print(VERSION)
         return 0

@@ -596,10 +596,12 @@ def test_subscription_server(st, monkeypatch):
 def test_ui_offers_one_link_when_cdn_set(st):
     ops.add_user(st, "mom")
     from vpnctl import webui
-    assert "Their personal link" not in webui.view_user(st, "mom")
+    assert "Send this one message" not in webui.view_user(st, "mom")
     ops.set_cdn(st, "s1", "edge.example.com")
     page = webui.view_user(st, "mom")
-    assert "Their personal link" in page and render.subscription_url(st, "mom") in page
+    assert "Send this one message" in page and render.subscription_url(st, "mom") in page
+    msg = profiles.message_sub_fa(render.subscription_url(st, "mom"))
+    assert msg.rstrip().endswith(render.subscription_url(st, "mom")) and "Hiddify" in msg
     assert "Older way" in page
 
 
@@ -639,3 +641,92 @@ def test_cloudflare_token_never_in_repo_or_state(st):
     assert "cloudflare.token" not in json.dumps(st.servers)
     txt = (ROOT / "server" / "install.sh").read_text()
     assert 'CF_DNS_API_TOKEN="$(cat "$CF_TOKEN_FILE")"' in txt   # read on the server only, never rendered
+
+
+# ------------------------------------------------------------------ usage meter
+def _fake_proc(d, cpu=(100, 0, 100, 800, 0), rx=1000, tx=2000):
+    (d / "net").mkdir(parents=True, exist_ok=True)
+    (d / "stat").write_text("cpu  " + " ".join(map(str, cpu + (0, 0, 0))) + "\n")
+    (d / "loadavg").write_text("0.50 0.40 0.30 1/100 1\n")
+    (d / "meminfo").write_text("MemTotal: 2048000 kB\nMemAvailable: 1024000 kB\n")
+    (d / "uptime").write_text("3600.0 100.0\n")
+    (d / "net/route").write_text("Iface\tDestination\tGateway\neth0\t00000000\t0101A8C0\n")
+    (d / "net/dev").write_text("h1\nh2\n  eth0: %d 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0\n" % (rx, tx))
+
+
+def test_meter_counts_deltas_per_user_and_protocol(tmp_path, monkeypatch):
+    monkeypatch.setattr(vpn_agent, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(vpn_agent, "PROC", tmp_path / "proc")
+    _fake_proc(tmp_path / "proc")
+    samples = iter([
+        {"user": {"mom": [1000, 5000]}, "proto": {"hy2": [1000, 5000]}},
+        {"user": {"mom": [3000, 15000], "dad": [100, 200]}, "proto": {"hy2": [3100, 15200]}},
+        {"user": {"mom": [500, 1000], "dad": [100, 200]}, "proto": {"hy2": [600, 1200]}},  # xray restarted
+    ])
+    monkeypatch.setattr(vpn_agent, "read_counters", lambda cfg: next(samples))
+    cfg = {"timezone": "Europe/Stockholm"}
+    con = vpn_agent.db()
+    m = vpn_agent.Meter()
+    t0 = 1_800_000_000.0
+    m.cycle(cfg, con, now=t0)                      # baseline: nothing counted
+    _fake_proc(tmp_path / "proc", cpu=(150, 0, 150, 1000, 0), rx=1000 + 15 * 125_000, tx=2000)
+    live = m.cycle(cfg, con, now=t0 + 15)
+    assert live["user"]["mom"] == {"up_bps": round(2000 * 8 / 15), "down_bps": round(10000 * 8 / 15)}
+    assert live["system"]["nic_rx_bps"] == 1_000_000 and live["system"]["cpu_pct"] == 33.3
+    assert live["system"]["mem_used_pct"] == 50.0 and live["system"]["load"][0] == 0.5
+    m.cycle(cfg, con, now=t0 + 30)
+    rows = dict((u, (up, dn)) for _, u, up, dn in con.execute("SELECT * FROM usage_user_day"))
+    assert rows["mom"] == (2000 + 500, 10000 + 1000)          # restart counted from zero, not negative
+    assert rows["dad"] == (100, 200)                           # new small counter counted from zero
+    assert json.loads((tmp_path / "state" / "live.json").read_text())["user"]["mom"]["down_bps"] > 0
+    # no IPs, no destinations stored anywhere
+    dump = "\n".join(con.iterdump())
+    assert "45." not in dump and "." not in "".join(r[1] for r in con.execute("SELECT * FROM usage_user_day"))
+
+
+def test_usage_summary_periods_and_report(tmp_path, monkeypatch):
+    import datetime as _dt
+    monkeypatch.setattr(vpn_agent, "STATE_DIR", tmp_path)
+    con = vpn_agent.db()
+    today = _dt.date(2026, 12, 7)                       # a Monday
+    rows = [("2026-12-06", "mom", 1_000_000, 9_000_000_000), ("2026-12-07", "mom", 5, 7),
+            ("2026-12-01", "dad", 2_000_000, 3_000_000), ("2026-11-15", "mom", 1, 1_000_000)]
+    con.executemany("INSERT INTO usage_user_day VALUES(?,?,?,?)", rows)
+    con.commit()
+    u = vpn_agent.usage_summary({"timezone": "Europe/Stockholm"}, con, today=today)
+    p = u["periods"]
+    assert p["today"]["total"] == {"up": 5, "down": 7}
+    assert p["yesterday"]["users"]["mom"]["down"] == 9_000_000_000
+    assert p["last_week"]["from"] == "2026-11-30" and p["last_week"]["total"]["down"] == 9_003_000_000
+    assert p["this_month"]["total"]["down"] == 9_003_000_007 and p["last_month"]["total"]["down"] == 1_000_000
+    txt = vpn_agent.usage_report_text(u)
+    assert "Yesterday" in txt and "Last week" in txt and "mom 9.0 GB" in txt and "Last month" not in txt
+    assert vpn_agent.human_bytes(1_500_000) == "1.5 MB"
+
+
+
+def test_landing_page_has_store_links():
+    page = vpn_agent.landing_page("https://edge.example.com:2083/s/abc", "http://203.0.113.10/t/x")
+    assert "https://apps.apple.com/app/id6596777532" in page
+    assert "https://play.google.com/store/apps/details?id=app.hiddify.com" in page
+    assert page.index("App Store") < page.index("hiddify://import/")   # install first, then add
+
+
+def test_usage_page_and_live_payload(st):
+    from vpnctl import usage_view
+    ops.add_user(st, "mom")
+    ex = {"s1": {"usage": {"timezone": "Europe/Stockholm", "today": "2026-12-07",
+                           "periods": {"this_month": {"from": "2026-12-01", "to": "2026-12-07",
+                                                      "users": {"mom": {"up": 10**8, "down": 3 * 10**9}},
+                                                      "total": {"up": 10**8, "down": 3 * 10**9}}},
+                           "daily": [{"day": "2026-12-07", "up": 1, "down": 2}], "daily_user": {},
+                           "protocols_30d": {"hy2": {"up": 1, "down": 3}}, "system_24h": [], "peak_7d": {},
+                           "availability_7d": 99.5, "availability_30d": None,
+                           "live": {"user": {"mom": {"up_bps": 1000, "down_bps": 2_000_000}},
+                                    "total": {"up_bps": 1000, "down_bps": 2_000_000},
+                                    "system": {"cpu_pct": 12.5, "mem_used_pct": 40}}}}}
+    page = usage_view.view(st, ex, {}, 6.24, [])
+    assert "3.1 GB" in page and "H2 (calls)" in page and "99.5%" in page and "2.0 Mbit/s" in page
+    assert "<script" in page and "/api/live" in page
+    p = usage_view.live_payload(st, {"s1": ex["s1"]["usage"]["live"]})
+    assert p["online"] == 1 and p["total"] == [1000, 2_000_000] and p["servers"]["s1"]["cpu_pct"] == 12.5

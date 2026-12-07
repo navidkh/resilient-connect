@@ -73,6 +73,8 @@ DEFAULT_CONFIG = {
     "ui": {
         # Tailscale login(s) allowed to use the admin web UI (`vpnctl ui`), e.g. "you@example.com"
         "allowed_logins": [],
+        # days in usage summaries and reports start at midnight in this time zone
+        "timezone": "Europe/Stockholm",
     },
     "privacy": {
         # Look up the network operator (ASN) of a client's IP when it submits a diagnostic

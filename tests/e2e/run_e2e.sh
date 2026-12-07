@@ -108,7 +108,7 @@ start_server() {
   ip netns exec rc-srv "$XRAY_BIN" run -c "$GEN/xray.json" >"$WORK/xray.log" 2>&1 & XRAY_PID=$!; PIDS+=("$XRAY_PID")
   if [[ -z "${AGENT_PID:-}" ]]; then
     mkdir -p "$WORK/agentstate"
-    VPN_AGENT_CONFIG="$GEN/agent.json" VPN_AGENT_STATE="$WORK/agentstate" VPN_AGENT_LIMIT_INTERVAL=2 \
+    VPN_AGENT_CONFIG="$GEN/agent.json" VPN_AGENT_STATE="$WORK/agentstate" VPN_AGENT_LIMIT_INTERVAL=2 VPN_AGENT_METER_INTERVAL=2 \
       ip netns exec rc-srv python3 "$REPO/server/agent/vpn_agent.py" serve >"$WORK/agent.log" 2>&1 & AGENT_PID=$!; PIDS+=("$AGENT_PID")
   fi
   sleep 2

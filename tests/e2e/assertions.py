@@ -226,6 +226,19 @@ def agent():
     act = ex["activity"]
     check("activity: mom seen on xray", (act.get("mom", {}).get("xray") or {}).get("last_seen"))
     check("activity: mom seen on awg", (act.get("mom", {}).get("awg") or {}).get("last_seen"))
+    u = ex.get("usage") or {}
+    today = ((u.get("periods") or {}).get("today") or {}).get("users", {})
+    mom = today.get("mom", {})
+    check("usage: mom's download counted today (speed tests ran through the tunnel)",
+          mom.get("down", 0) > 5_000_000, json.dumps(mom))
+    check("usage: mom's upload counted", mom.get("up", 0) > 1_000_000, json.dumps(mom))
+    check("usage: per-protocol totals include hysteria2 and awg",
+          {"hy2", "awg"} <= set(u.get("protocols_30d", {})), json.dumps(list(u.get("protocols_30d", {}))))
+    live = u.get("live") or {}
+    sy = live.get("system") or {}
+    check("usage: live server load present", "cpu_pct" in sy and "mem_used_pct" in sy, json.dumps(sy))
+    check("usage: probe user never counted", "probe" not in today)
+    check("usage: stores no IPs", "45.90.0.2" not in json.dumps(u) and "45.92.0.2" not in json.dumps(u))
 
 
 if __name__ == "__main__":

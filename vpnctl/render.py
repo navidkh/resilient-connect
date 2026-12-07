@@ -211,6 +211,7 @@ def agent_config(st: State, server: str) -> dict:
     users = st.active_users()
     return {
         "server": srv["name"],
+        "timezone": st.config.get("ui", {}).get("timezone") or "Europe/Stockholm",
         "location": srv.get("location", ""),
         "provider": srv.get("provider", ""),
         "diag_ip": DIAG_IP,

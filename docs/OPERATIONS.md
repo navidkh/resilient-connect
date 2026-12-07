@@ -79,10 +79,28 @@ tools/install-ui.sh        # installs Tailscale (free plan), asks you to approve
 - **Who can use it:** only the Tailscale login(s) in `ui.allowed_logins`, checked through the `Tailscale-User-Login` header. Actions are POST requests with CSRF protection.
 - **Firewall:** Tailscale runs with `--netfilter-mode=off`, so the project's nftables rules stay in charge.
 
+## Usage page (admin UI → Usage)
+
+- **Right now:** download/upload speed (15-second average), people using it, and per server CPU, memory,
+  disk, network in/out, load and uptime. It refreshes every 15 s only while the page is open, with one small
+  SSH command per server, so there is no measurable load on the server.
+- **Traffic:** today, this week, this month and the last 30 days, per person (download, upload, speed now) and in total;
+  a 31-day bar chart; and per person a 31-day chart under *Usage* on their page.
+- **Which connections carry the traffic** (Main, H2, Backup, CDN, AmneziaWG). If one suddenly drops to zero while the
+  others grow, it is probably being blocked.
+- **Key numbers:** availability over 7 and 30 days, active people, cost per person, cost per GB, and the median delay and loss from phone tests.
+- **Reports:** the daily report (if an alert channel is configured) now includes yesterday's traffic. On Mondays it
+  adds last week, and on the 1st it adds last month.
+
+What is stored (on the server, `/var/lib/vpn-agent/agent.db`): per person **one row per day** with bytes up/down;
+totals and per-connection-type bytes per hour; server load every 5 minutes (kept 35 days). There are no destinations,
+no IP addresses and no per-person hourly detail. Days follow `ui.timezone` (default Europe/Stockholm; change with
+`vpnctl config set ui.timezone Asia/Tehran` and then `vpnctl push`).
+
 ## One-link onboarding and video calls
 
-Once the CDN hostname is set, a person's page in the admin UI shows **two messages**: a short Persian note and their personal link.
-They open the link, tap **Add to Hiddify**, connect, and tap **Test connection**. To test again later, they just open the same link.
+Once the CDN hostname is set, a person's page in the admin UI shows **one message**: a short Persian note that ends with their personal link.
+The link page has App Store / Google Play buttons for Hiddify, then **Add to Hiddify**, then **Test connection**. To test again later, they just open the same link.
 Hiddify refreshes the config list every 6 hours, so protocol changes need no action from them.
 
 Existing users who imported the old pasted text: send them the two new messages once. The new profile becomes the active one, and the old one can stay or be deleted.

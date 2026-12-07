@@ -21,7 +21,9 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import dashboard, ops, profiles, remote, render
+import time
+
+from . import dashboard, ops, profiles, remote, render, usage_view
 from .state import State, StateError
 
 E = html.escape
@@ -153,12 +155,12 @@ def _rel(ts: str | None) -> str:
 
 def _page(title: str, body: str, flash: str = "", error: bool = False, dock: str = "", back: bool = False) -> bytes:
     f = f'<div class="toast{" err" if error else ""}" role="status">{E(flash)}</div>' if flash else ""
-    nav = ("<div class=top><a href='/'>&larr; Home</a><a href='/report'>Full report</a></div>" if back
-           else "<div class=top><span class=sub>resilient-connect</span><a href='/report'>Full report</a></div>")
+    nav = ("<div class=top><a href='/'>&larr; Home</a><span><a href='/usage'>Usage</a> &nbsp; <a href='/report'>Full report</a></span></div>" if back
+           else "<div class=top><span class=sub>resilient-connect</span><span><a href='/usage'>Usage</a> &nbsp; <a href='/report'>Full report</a></span></div>")
     d = f"<div class=dock><div class=in>{dock}</div></div>" if dock else ""
     return (f"<!doctype html><html lang=en><head><meta charset=utf-8>"
             f"<meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'>"
-            f"<meta name=theme-color content='#1f2a44'><title>{E(title)}</title><style>{CSS}</style></head><body>"
+            f"<meta name=theme-color content='#1f2a44'><title>{E(title)}</title><style>{CSS}{usage_view.CSS}</style></head><body>"
             f"<main>{nav}{f}{body}</main>{d}"
             "<script>document.addEventListener('submit',e=>{const b=e.target.querySelector('button[type=submit],button:not([type])');"
             "if(b){b.disabled=true;b.dataset.l=b.textContent;b.textContent=b.dataset.busy||'Working…';}});</script>"
@@ -173,6 +175,28 @@ class Cache:
     exports: dict = {}
     errors: dict = {}
     at: str | None = None
+    live: dict = {}
+    live_at: float = 0.0
+
+
+def _live(st: State) -> dict:
+    """Live speed + load from every server, at most once per 10 s (one tiny ssh command each)."""
+    if time.time() - Cache.live_at > 10:
+        lives = {}
+        for n, s in st.servers.items():
+            if not s.get("bootstrapped"):
+                continue
+            try:
+                r = remote.ssh(st, s, "python3 /opt/vpn-agent/vpn_agent.py live", timeout=15, check=False)
+                lives[n] = json.loads(r.stdout or "{}") if r.returncode == 0 else {}
+            except Exception:
+                lives[n] = {}
+        Cache.live, Cache.live_at = lives, time.time()
+    return Cache.live
+
+
+def _usage_merged() -> dict:
+    return usage_view.merge(Cache.exports)
 
 
 def _collect(st: State, refresh: bool) -> None:
@@ -197,6 +221,17 @@ def _last_seen(st: State, user: str) -> str | None:
             if v.get("last_seen") and (best is None or v["last_seen"] > best):
                 best = v["last_seen"]
     return best
+
+
+def _server_line(name: str) -> str:
+    u = (Cache.exports.get(name) or {}).get("usage") or {}
+    sy = ((u.get("live") or {}).get("system")) or {}
+    if not sy:
+        return ""
+    t = (u.get("live") or {}).get("total") or {}
+    return (f"<p class=sub>CPU {sy.get('cpu_pct', '—')}% · memory {sy.get('mem_used_pct', '—')}% · "
+            f"now &darr; {usage_view.fbps(t.get('down_bps'))} &uarr; {usage_view.fbps(t.get('up_bps'))} · "
+            f"<a href='/usage'>usage</a></p>")
 
 
 def _fmt(v, unit):
@@ -243,10 +278,12 @@ def view_home(st: State) -> tuple[str, str]:
                    f"<div class=tape aria-label='last 8 hours of checks'>{cells}</div>"
                    f"<div class=legend><span>8 hours ago</span><span>{E(name)} · {E(srv.get('provider', ''))} · "
                    f"€{srv.get('monthly_cost_eur', 0):.2f}/mo</span><span>now</span></div>"
+                   + _server_line(name)
                    + (f"<p class='sub bad'>Failing: {E(', '.join(failed))}</p>" if failed else "")
                    + (f"<p class='sub bad'>{E(Cache.errors[name])}</p>" if name in Cache.errors else "")
                    + "</section>")
 
+    mu = _usage_merged()
     out.append("<h2>Family</h2><div class=list>")
     users = sorted(st.users.values(), key=lambda u: (u["status"] != "active", u["name"]))
     if not users:
@@ -264,6 +301,9 @@ def view_home(st: State) -> tuple[str, str]:
                     if ((Cache.exports.get(n) or {}).get("devices") or {}).get(u["name"])), None)
         devtxt = (f" · {dev['connected']}/{lim} devices" + (f", {dev['refused']} refused" if dev.get("refused") else "")
                   if dev else (f" · up to {lim} devices" if lim else ""))
+        tday = sum((mu["periods"].get("today") or {"users": {}})["users"].get(u["name"], [0, 0]))
+        if tday:
+            devtxt += f" · {usage_view.fbytes(tday)} today"
         out.append(f"<a class=item href='/user/{E(u['name'])}'><span class='dot {dot}'></span><div class=grow>"
                    f"<div class=t>{E(u['name'])}</div><div class=sub>{'last connected ' + _rel(ls) if ls else 'not connected yet'}{E(devtxt)}</div></div>"
                    f"<span class=chev>&rsaquo;</span></a>")
@@ -312,11 +352,11 @@ def view_user(st: State, name: str) -> str:
     out = [f"<h1>{E(name)}</h1><p class=sub>{'Last connected ' + _rel(ls) if ls else 'Not connected yet'}</p>"]
     sub = render.subscription_url(st, name)
     if sub:
-        out.append("<h2>Send these two messages</h2><p class=sub>The link opens a page with big buttons: "
-                   "add to Hiddify, then test. Settings update by themselves after that.</p>")
+        out.append("<h2>Send this one message</h2><p class=sub>A short Persian note with their personal link. "
+                   "The link opens a page with big buttons: install Hiddify (App Store / Google Play), add, test. "
+                   "Settings update by themselves after that. Keep the link private.</p>")
         for i, (title, hint, text) in enumerate([
-                ("A short note", "Persian, says which buttons to tap", profiles.message_sub_fa()),
-                ("Their personal link", "Keep it private. They can open it again any time to test.", sub)], 1):
+                ("Their message", "Note + personal link, iPhone and Android", profiles.message_sub_fa(sub))], 1):
             out.append(f"""<div class=step id=k{i}><span class=n data-n={i}></span><b>{title}</b>
 <div class=preview dir=auto>{E(hint)}</div>
 <div class=acts><button onclick="sh('k{i}')">Share</button><button class=quiet onclick="cp('k{i}')">Copy</button></div>
@@ -350,6 +390,12 @@ def view_user(st: State, name: str) -> str:
                   for srv in sorted(st.servers.values(), key=lambda s: s["index"]))
     out.append(f"<details><summary>If the connection stops working</summary><p class=sub>Send the backup file "
                f"(AmneziaWG). They open it and choose Hiddify.</p><div class=row>{awg}</div></details>")
+    mu = _usage_merged()
+    cells = "".join(f"<div><span class=k>{lbl}</span><b>{usage_view.fbytes(sum((mu['periods'].get(k) or {'users': {}})['users'].get(name, [0, 0])))}</b></div>"
+                    for k, lbl in (("today", "Today"), ("this_week", "This week"), ("this_month", "This month")))
+    days = sorted((mu["daily_user"].get(name) or {}).items())[-31:]
+    out.append(f"<details><summary>Usage</summary><div class=tot>{cells}</div>"
+               + usage_view._bars([(d, v[0], v[1]) for d, v in days]) + "</details>")
     lim = int(u.get("max_devices") or 0)
     dev = {}
     for n in st.servers:
@@ -436,6 +482,17 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK:
                     body, dock = view_home(st)
                 return self._send(200, _page("resilient-connect", body, flash, err, dock=dock))
+            if parts == ["usage"]:
+                with LOCK:
+                    if Cache.at is None:
+                        _collect(st, refresh=False)
+                    reps = [r for ex in Cache.exports.values() if ex for r in ex.get("reports", [])]
+                    body = usage_view.view(st, Cache.exports, Cache.errors, ops.monthly_cost(st), reps)
+                return self._send(200, _page("Usage", body, flash, err, back=True))
+            if parts == ["api", "live"]:
+                payload = usage_view.live_payload(st, _live(st))
+                return self._send(200, json.dumps(payload).encode(), "application/json",
+                                  {"Cache-Control": "no-store"})
             if parts == ["report"]:
                 with LOCK:
                     if Cache.at is None:
